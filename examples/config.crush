@@ -1,0 +1,40 @@
+# crush — startup script
+# Copy to ~/.config/crush/config.crush
+#
+# This is crush code itself: it runs line by line, interactive
+# sessions only, AFTER config.json. Aliases, export and any command
+# you would run at the prompt work here. Lines starting with # are
+# comments. If one line fails, the next ones still run.
+#
+# Note: `crush reload` re-executes this whole file. Aliases and
+# exports repeat harmlessly; appending to PATH duplicates on every
+# reload (harmless, but know it).
+
+# --- environment -----------------------------------------------------
+export EDITOR=nvim
+export VISUAL=nvim
+# export PATH=$HOME/.local/bin:$PATH
+
+# --- navigation shortcuts ---------------------------------------------
+alias ..='cd ..'
+alias ...='cd ../..'
+alias ll='ls -la'
+alias la='ls -A'
+alias l='ls -CF'
+
+# --- git ----------------------------------------------------------------
+alias gs='git status'
+alias gd='git diff'
+alias gl='git log --oneline -10'
+alias gp='git pull'
+
+# --- quality of life -----------------------------------------------------
+alias cls='clear'
+alias grep='grep --color=auto'
+alias df='df -h'
+alias free='free -h'
+
+# --- greeting (optional, uncomment what you have installed) -------------
+# fastfetch
+# neofetch
+# echo "hi, $USER — happy hacking 🦀"

@@ -1,0 +1,89 @@
+{
+  "_about": "crush — declarative configuration. Copy to ~/.config/crush/config.json",
+  "_comments": "JSON has no comments: keys starting with _ are ignored by crush, use them as comments.",
+  "_how_it_works": "Every key is optional. Whatever is missing uses the default. Unknown keys are ignored (crush doctor warns about them, so typos are findable). Grouping is only organisation: do not repeat the same key name in two places. Edit interactively with `crush config`.",
+  "theme": "default",
+  "_theme_note": "Built-in theme, a ready-made colour set: default, dracula, nord, gruvbox, mono, paper (light terminal) or okabe (colourblind-safe). The explicit colours below win over the theme — for the theme to apply whole, delete the colors block or keep only what you want to override.",
+  "prompt": {
+    "_format_note": "Placeholders in braces become real values: {cwd} {cwd_short} {cwd_icon} {git} {git_status} {venv} {distro} {os} {distro_name} {user} {host} {time} {status} {exit_code} {duration} {jobs} {newline}. The coloured arrow at the end is automatic while the format has no {status}.",
+    "format": "{cwd} {git} {status}",
+    "_symbol_note": "Status arrow character: colour ok when the last command succeeded, error when it failed. Try $, ➜, » or whatever you like.",
+    "symbol": "❯",
+    "_distro_note": "Distro logo for {distro}: auto (detect from /etc/os-release), none, a distro id (arch, ubuntu, debian, fedora, ...), crab, or any literal glyph. Nerd Font icons show the logo glyph; unicode icons show a badge like [A] only when a distro is chosen explicitly.",
+    "distro": "auto",
+    "_show_exit_code_note": "Shows [code] in the prompt after a failure. false hides it.",
+    "show_exit_code": true,
+    "_show_git_note": "Shows the {git} branch segment. false hides it.",
+    "show_git": true,
+    "_duration_note": "Shows how long the command took (took 3.2s) only above this threshold, in milliseconds. 0 always shows it.",
+    "duration_over_ms": 2000
+  },
+  "colors": {
+    "_colors_note": "Basic names: black, red, green, yellow, blue, magenta, cyan, white — and none for no colour. Also bright-cyan and friends, styles like bold cyan or dim white, backgrounds like bg:blue, and hex truecolor, e.g. #bd93f9. NO_COLOR turns all colours off.",
+    "cwd": "cyan",
+    "git": "magenta",
+    "ok": "green",
+    "error": "red",
+    "user": "blue",
+    "host": "white",
+    "time": "yellow",
+    "_ghost_note": "Colour of the autosuggestion ghost text.",
+    "ghost": "bright-black"
+  },
+  "editor": {
+    "_editor_note": "Ghost-text autosuggestions from history and live syntax highlighting while you type.",
+    "autosuggestions": true,
+    "syntax_highlighting": true
+  },
+  "listing": {
+    "_icons_note": "Icon set for the builtin ls and the completion menu: auto (nerd when a Nerd Font is detected, else unicode), nerd, unicode, ascii or none.",
+    "icons": "auto",
+    "_listing_note": "listing_colors colours ls by file type; builtin_ls is the pretty ls on terminals (pipes and scripts always get the system ls); dirs_first groups directories before files; export_ls_colors exports a generated LS_COLORS when you have none, so external tools agree.",
+    "listing_colors": true,
+    "builtin_ls": true,
+    "dirs_first": true,
+    "export_ls_colors": true,
+    "_category_note": "Per-category colour overrides win over LS_COLORS and the theme. Delete a line to go back to the default. color_broken is for broken symlinks.",
+    "color_dir": "bold blue",
+    "color_exec": "bold green",
+    "color_link": "italic cyan",
+    "color_broken": "bold red underline",
+    "color_code": "yellow",
+    "color_image": "magenta",
+    "color_archive": "red",
+    "color_doc": "white"
+  },
+  "navigation": {
+    "_navigation_note": "z jumps to the most frecent matching directory (prevd/nextd/dirh walk the session history).",
+    "z": true
+  },
+  "terminal": {
+    "_terminal_note": "OSC 7/133 shell integration and the terminal title (cwd + running command). CRUSH_TERMINAL_INTEGRATION / CRUSH_TERMINAL_TITLE override per session.",
+    "integration": true,
+    "title": true
+  },
+  "greeting": {
+    "_greeting_note": "One-line greeting with the distro logo on interactive start. Off by default; set true to enable. CRUSH_GREETING overrides per session.",
+    "enabled": false
+  },
+  "font": {
+    "_font_note": "Your preferred font family, remembered for terminal snippets in `crush config`. The terminal owns the actual font; crush never installs fonts.",
+    "font_family": ""
+  },
+  "history": {
+    "_history_note": "Where history is saved and how many commands to keep. Without the file key, crush picks the default location ($XDG_DATA_HOME/crush/history). max_entries 0 disables history.",
+    "file": "~/.local/share/crush/history",
+    "max_entries": 5000,
+    "ignore_dups": true
+  },
+  "jobs": {
+    "_jobs_note": "true announces background jobs as they finish; false stays quiet.",
+    "report_deaths": true
+  },
+  "completion": {
+    "_completion_note": "Tab completion for commands, paths, variables and jobs, with a selectable menu.",
+    "enabled": true
+  },
+  "_trace_note": "true starts crush with --trace diagnostics on.",
+  "trace": false
+}

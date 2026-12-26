@@ -1,0 +1,21 @@
+# Build output
+/crush
+/build/
+/build-debug/
+*.o
+*.d
+
+# Crash dumps and tool leftovers
+core
+core.*
+vgcore.*
+*.gcda
+*.gcno
+
+# Python test bytecode
+__pycache__/
+*.pyc
+
+# Editor backups
+*~
+*.swp

@@ -1,0 +1,1086 @@
+/**
+ * @file complete.c
+ * @brief Tab-completion engine (see complete.h).
+ *
+ * Contexts, in the order they are recognised for the word at the
+ * cursor:
+ *  - `$VAR` / `${VAR}` anywhere in the word: environment names
+ *    (plus $? $$ $# $@ $* $! and positional $0..$n when present);
+ *  - `%...`: running job ids ("%1", "%2", ...);
+ *  - first word of a command (start, or after | ; & && ||, skipping
+ *    VAR=value prefixes and timeout/sudo/command/env): builtins,
+ *    aliases and executables on $PATH — or paths, when the word
+ *    already contains a '/';
+ *  - starter specs: `git` subcommands (with descriptions) and
+ *    branch names after checkout/switch/merge/rebase (read from
+ *    .git/refs and packed-refs, no fork), `crush`
+ *    config/reload/doctor, `kill` signals, `set` options,
+ *    `history clear`;
+ *  - after `cd`/`z`: directories only (`z` also offers the known
+ *    directories from the frecency store);
+ *  - otherwise: filesystem paths, directories with a trailing '/',
+ *    hidden files only when the typed prefix starts with '.'.
+ *
+ * Candidates replace the whole word range and are sorted with
+ * duplicates removed; kinds and descriptions travel with their
+ * candidate through the sort (on a duplicate the first kind wins,
+ * so a name that is both a builtin and a $PATH executable reads
+ * as a builtin). Shell-special characters in file names are
+ * backslash-escaped so an inserted candidate stays one word; the
+ * icon/colour a candidate is displayed with never enters the line.
+ */
+#include "crush.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <pwd.h>
+#include <sys/stat.h>
+
+extern char **environ;
+
+/* g_script_argc is declared in expand.h; redeclared weak here so
+ * this module can be unit-tested (and linked) without the REPL or
+ * the expander, in which case &g_script_argc is NULL. */
+extern int g_script_argc __attribute__((weak));
+
+/* ------------------------------------------------------------------ */
+/* Candidate collection                                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char *text;           /* owned candidate replacement */
+    CompletionKind kind;
+    char *desc;           /* owned description, or NULL */
+} Cand;
+
+typedef struct {
+    Cand *items;
+    int len, cap;
+} CandVec;
+
+static void cand_push(CandVec *v, char *text, CompletionKind kind,
+                      char *desc)
+{
+    if (v->len == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 16;
+        v->items = xrealloc(v->items, (size_t)v->cap * sizeof(Cand));
+    }
+    v->items[v->len].text = text;
+    v->items[v->len].kind = kind;
+    v->items[v->len].desc = desc;
+    v->len++;
+}
+
+static void cand_push_dup(CandVec *v, const char *text,
+                          CompletionKind kind, const char *desc)
+{
+    cand_push(v, xstrdup(text), kind, desc ? xstrdup(desc) : NULL);
+}
+
+static int cmp_cand(const void *a, const void *b)
+{
+    return strcmp(((const Cand *)a)->text, ((const Cand *)b)->text);
+}
+
+/* Stable-enough sort + dedup: qsort is not stable, so duplicates are
+ * resolved by kind priority instead — the lowest CompletionKind
+ * value among duplicates wins (BUILTIN < COMMAND is false in the
+ * enum, so compare through a priority table). */
+static int kind_priority(CompletionKind k)
+{
+    switch (k) {
+    case COMPLETION_BUILTIN: return 0;
+    case COMPLETION_ALIAS: return 1;
+    case COMPLETION_SUBCOMMAND: return 2;
+    case COMPLETION_COMMAND: return 3;
+    case COMPLETION_DIRECTORY: return 4;
+    case COMPLETION_FILE: return 5;
+    case COMPLETION_VARIABLE: return 6;
+    case COMPLETION_JOB: return 7;
+    default: return 8;
+    }
+}
+
+static void cand_sort_dedup(CandVec *v)
+{
+    if (v->len > 1)
+        qsort(v->items, (size_t)v->len, sizeof(Cand), cmp_cand);
+    int w = 0;
+    for (int r = 0; r < v->len; r++) {
+        if (w > 0 && strcmp(v->items[w - 1].text, v->items[r].text) == 0) {
+            /* Keep the better-priority kind/description. */
+            if (kind_priority(v->items[r].kind) <
+                kind_priority(v->items[w - 1].kind)) {
+                free(v->items[w - 1].desc);
+                v->items[w - 1].kind = v->items[r].kind;
+                v->items[w - 1].desc = v->items[r].desc;
+            } else if (!v->items[w - 1].desc) {
+                v->items[w - 1].desc = v->items[r].desc;
+            } else {
+                free(v->items[r].desc);
+            }
+            free(v->items[r].text);
+        } else {
+            v->items[w++] = v->items[r];
+        }
+    }
+    v->len = w;
+}
+
+static void cand_free(CandVec *v)
+{
+    for (int i = 0; i < v->len; i++) {
+        free(v->items[i].text);
+        free(v->items[i].desc);
+    }
+    free(v->items);
+    memset(v, 0, sizeof(*v));
+}
+
+/* Descriptions for the most recent complete_line() call, parallel
+ * to its candidates. complete.h has no descriptions field, so the
+ * editor reads them through completion_descriptions() and copies
+ * what it needs before the next completion attempt. */
+static char **last_descriptions = NULL;
+static int last_descriptions_len = 0;
+
+static void clear_descriptions(void)
+{
+    for (int i = 0; i < last_descriptions_len; i++)
+        free(last_descriptions[i]);
+    free(last_descriptions);
+    last_descriptions = NULL;
+    last_descriptions_len = 0;
+}
+
+/**
+ * @brief Descriptions parallel to the last complete_line() result.
+ * @return Borrowed array of borrowed strings (NULL entries where a
+ *         candidate has no description), valid until the next
+ *         complete_line() or completion_free() call; NULL when the
+ *         last result was empty.
+ */
+const char *const *completion_descriptions(void)
+{
+    return (const char *const *)last_descriptions;
+}
+
+char *completion_common_prefix(const StrVec *candidates)
+{
+    if (!candidates || candidates->len == 0)
+        return xstrdup("");
+    const char *first = candidates->items[0];
+    size_t n = strlen(first);
+    for (int i = 1; i < candidates->len; i++) {
+        size_t j = 0;
+        while (j < n && candidates->items[i][j] == first[j])
+            j++;
+        n = j;
+        if (n == 0)
+            break;
+    }
+    return xstrndup(first, n);
+}
+
+void completion_free(Completion *c)
+{
+    if (!c)
+        return;
+    sv_free(&c->candidates);
+    free(c->common_prefix);
+    free(c->kinds);
+    memset(c, 0, sizeof(*c));
+    clear_descriptions();
+}
+
+static int is_delim(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '|' || c == ';' ||
+           c == '&' || c == '<' || c == '>' || c == '(' || c == ')' ||
+           c == '\'' || c == '"' || c == '`';
+}
+
+/** Escape shell-special characters so the candidate stays one word. */
+static char *escape_name(const char *name)
+{
+    static const char specials[] = " \t'\"$`;&|<>()*?[]{}#\\!=~%";
+    StrBuf b = {0};
+    for (const char *p = name; *p; p++) {
+        if (strchr(specials, *p) || (unsigned char)*p < 0x20 ||
+            *p == 0x7F)
+            sb_putc(&b, '\\');
+        sb_putc(&b, *p);
+    }
+    return sb_steal(&b);
+}
+
+/** Remove backslash escapes from a typed prefix, for matching. */
+static char *unescape(const char *s)
+{
+    StrBuf b = {0};
+    for (const char *p = s; *p; p++) {
+        if (*p == '\\' && p[1])
+            p++;
+        sb_putc(&b, *p);
+    }
+    return sb_steal(&b);
+}
+
+static int ci_starts_with(const char *s, const char *prefix)
+{
+    while (*prefix) {
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix))
+            return 0;
+        s++;
+        prefix++;
+    }
+    return 1;
+}
+
+static int ci_contains(const char *s, const char *needle)
+{
+    size_t n = strlen(needle);
+    if (n == 0)
+        return 1;
+    for (; *s; s++)
+        if (ci_starts_with(s, needle))
+            return 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Spec tables (starter native completion specs)                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const char *name;
+    const char *desc;
+} Spec;
+
+static const Spec builtin_specs[] = {
+    { "cd", "change directory" },
+    { "pwd", "print working directory" },
+    { "echo", "print arguments" },
+    { "export", "set environment variable" },
+    { "unset", "remove variable" },
+    { "env", "print environment" },
+    { "exit", "exit the shell" },
+    { "help", "list builtins" },
+    { "type", "describe a command" },
+    { "alias", "define or list aliases" },
+    { "unalias", "remove an alias" },
+    { "abbr", "define an abbreviation" },
+    { "history", "show command history" },
+    { "jobs", "list background jobs" },
+    { "fg", "foreground a job" },
+    { "bg", "background a job" },
+    { "kill", "signal a job or process" },
+    { "wait", "wait for jobs" },
+    { "disown", "detach a job" },
+    { "reap", "report finished jobs" },
+    { "source", "run a script in this shell" },
+    { ".", "run a script in this shell" },
+    { "crush", "config / reload / doctor" },
+    { "set", "shell options" },
+    { "trace", "toggle tracing" },
+    { "true", "succeed" },
+    { "false", "fail" },
+    { ":", "do nothing, succeed" },
+    { "ls", "list directory (native)" },
+    { "z", "jump to a known directory" },
+    { "prevd", "previous directory" },
+    { "nextd", "next directory" },
+    { "dirh", "directory history" },
+    { NULL, NULL }
+};
+
+static const char *builtin_description(const char *name)
+{
+    for (int i = 0; builtin_specs[i].name; i++)
+        if (strcmp(builtin_specs[i].name, name) == 0)
+            return builtin_specs[i].desc;
+    return "builtin";
+}
+
+static const Spec git_specs[] = {
+    { "status", "show working tree status" },
+    { "add", "stage files" },
+    { "commit", "record changes" },
+    { "push", "push to a remote" },
+    { "pull", "fetch and merge" },
+    { "fetch", "download from a remote" },
+    { "checkout", "switch branch or restore files" },
+    { "switch", "switch branch" },
+    { "merge", "merge a branch" },
+    { "rebase", "reapply commits on another base" },
+    { "branch", "list or manage branches" },
+    { "log", "show commit history" },
+    { "diff", "show changes" },
+    { "stash", "stash working tree changes" },
+    { "clone", "clone a repository" },
+    { "init", "create a repository" },
+    { "reset", "reset HEAD or index" },
+    { "restore", "restore working tree files" },
+    { "rm", "remove files from the index" },
+    { "mv", "move or rename a file" },
+    { "remote", "manage remotes" },
+    { "tag", "list or create tags" },
+    { "show", "show a commit or object" },
+    { "blame", "annotate file lines" },
+    { "cherry-pick", "apply a commit" },
+    { "revert", "revert a commit" },
+    { "bisect", "binary-search a regression" },
+    { "clean", "remove untracked files" },
+    { "config", "get or set git options" },
+    { "grep", "search tracked files" },
+    { "rev-parse", "parse revisions" },
+    { NULL, NULL }
+};
+
+static const Spec crush_specs[] = {
+    { "config", "open the configurator" },
+    { "reload", "reload config and startup.crush" },
+    { "doctor", "check configuration health" },
+    { NULL, NULL }
+};
+
+static const Spec signal_specs[] = {
+    { "-TERM", "terminate (15)" },
+    { "-KILL", "kill, cannot be caught (9)" },
+    { "-INT", "interrupt, like Ctrl-C (2)" },
+    { "-HUP", "hangup (1)" },
+    { "-QUIT", "quit with core dump (3)" },
+    { "-USR1", "user signal 1 (10)" },
+    { "-USR2", "user signal 2 (12)" },
+    { "-STOP", "stop, cannot be caught (19)" },
+    { "-CONT", "continue a stopped process (18)" },
+    { "-PIPE", "broken pipe (13)" },
+    { "-ALRM", "timer alarm (14)" },
+    { "-WINCH", "window size changed (28)" },
+    { NULL, NULL }
+};
+
+static void complete_specs(const Spec *specs, const char *word,
+                           CandVec *out)
+{
+    size_t plen = strlen(word);
+    for (int i = 0; specs[i].name; i++)
+        if (strncmp(specs[i].name, word, plen) == 0)
+            cand_push_dup(out, specs[i].name, COMPLETION_SUBCOMMAND,
+                          specs[i].desc);
+}
+
+/* ------------------------------------------------------------------ */
+/* Context: variables                                                  */
+/* ------------------------------------------------------------------ */
+
+static void complete_variable(const char *prefix, int braced, CandVec *out)
+{
+    size_t plen = strlen(prefix);
+    for (char **e = environ; e && *e; e++) {
+        const char *eq = strchr(*e, '=');
+        if (!eq)
+            continue;
+        size_t nlen = (size_t)(eq - *e);
+        if (nlen >= plen && strncmp(*e, prefix, plen) == 0) {
+            StrBuf b = {0};
+            if (braced)
+                sb_printf(&b, "${%.*s}", (int)nlen, *e);
+            else
+                sb_printf(&b, "$%.*s", (int)nlen, *e);
+            cand_push(out, sb_steal(&b), COMPLETION_VARIABLE,
+                      xstrdup("environment variable"));
+        }
+    }
+    if (!braced) {
+        static const Spec specials[] = {
+            { "?", "last exit status" }, { "$", "shell pid" },
+            { "#", "argument count" },   { "@", "all arguments" },
+            { "*", "all arguments joined" }, { "!", "last background pid" },
+            { NULL, NULL }
+        };
+        for (int i = 0; specials[i].name; i++) {
+            if (strncmp(specials[i].name, prefix, plen) == 0) {
+                StrBuf b = {0};
+                sb_printf(&b, "$%s", specials[i].name);
+                cand_push(out, sb_steal(&b), COMPLETION_VARIABLE,
+                          xstrdup(specials[i].desc));
+            }
+        }
+        int max_pos = (&g_script_argc && g_script_argc > 0)
+                          ? g_script_argc : 0;
+        if (max_pos > 9)
+            max_pos = 9;
+        for (int i = 0; i <= max_pos; i++) {
+            char digit[2] = { (char)('0' + i), '\0' };
+            if (strncmp(digit, prefix, plen) == 0) {
+                StrBuf b = {0};
+                sb_printf(&b, "$%s", digit);
+                cand_push(out, sb_steal(&b), COMPLETION_VARIABLE,
+                          xstrdup("positional parameter"));
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Context: jobs                                                       */
+/* ------------------------------------------------------------------ */
+
+static void complete_job(const char *word, CandVec *out)
+{
+    size_t plen = strlen(word);
+    for (int i = 0; i < g_njobs; i++) {
+        if (g_jobs[i].done)
+            continue;
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%%%d", g_jobs[i].id);
+        if (strncmp(buf, word, plen) == 0)
+            cand_push_dup(out, buf, COMPLETION_JOB,
+                          g_jobs[i].cmdline ? g_jobs[i].cmdline : "job");
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Context: files                                                      */
+/* ------------------------------------------------------------------ */
+
+/** Expand a leading ~ or ~user in a directory part, for listing. */
+static char *expand_dir_tilde(const char *dir)
+{
+    if (dir[0] != '~')
+        return xstrdup(dir);
+    const char *slash = strchr(dir, '/');
+    size_t ulen = slash ? (size_t)(slash - (dir + 1)) : strlen(dir + 1);
+    const char *home = NULL;
+    if (ulen == 0) {
+        home = home_dir();
+    } else {
+        char *user = xstrndup(dir + 1, ulen);
+        struct passwd *pw = getpwnam(user);
+        if (pw)
+            home = pw->pw_dir;
+        free(user);
+    }
+    if (!home)
+        return xstrdup(dir);
+    StrBuf b = {0};
+    sb_puts(&b, home);
+    if (slash)
+        sb_puts(&b, slash);
+    return sb_steal(&b);
+}
+
+static void complete_file(const char *word, int dirs_only,
+                          int exec_only, CandVec *out)
+{
+    const char *slash = strrchr(word, '/');
+    char *dir_part;   /* as typed, including trailing '/', or "" */
+    const char *base; /* typed prefix of the final component */
+    if (slash) {
+        dir_part = xstrndup(word, (size_t)(slash - word) + 1);
+        base = slash + 1;
+    } else {
+        dir_part = xstrdup("");
+        base = word;
+    }
+    char *base_plain = unescape(base);
+    size_t blen = strlen(base_plain);
+
+    char *list_dir;
+    if (!*dir_part) {
+        list_dir = xstrdup(".");
+    } else {
+        char *trimmed = xstrndup(dir_part, strlen(dir_part) - 1);
+        list_dir = expand_dir_tilde(*trimmed ? trimmed : "/");
+        free(trimmed);
+    }
+
+    DIR *d = opendir(list_dir);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            const char *name = ent->d_name;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                continue;
+            if (name[0] == '.' && base_plain[0] != '.')
+                continue; /* hidden only when the prefix asks */
+            if (strncmp(name, base_plain, blen) != 0)
+                continue;
+            char *full = path_join(list_dir, name);
+            struct stat st;
+            int is_dir = 0, is_exec = 0;
+            if (stat(full, &st) == 0) {
+                is_dir = S_ISDIR(st.st_mode);
+                is_exec = !is_dir && access(full, X_OK) == 0;
+            }
+            free(full);
+            if (dirs_only && !is_dir)
+                continue;
+            if (exec_only && !is_dir && !is_exec)
+                continue;
+            char *esc = escape_name(name);
+            StrBuf b = {0};
+            sb_puts(&b, dir_part);
+            sb_puts(&b, esc);
+            if (is_dir)
+                sb_putc(&b, '/');
+            free(esc);
+            CompletionKind kind = is_dir ? COMPLETION_DIRECTORY
+                                  : exec_only ? COMPLETION_COMMAND
+                                              : COMPLETION_FILE;
+            cand_push(out, sb_steal(&b), kind,
+                      is_dir ? xstrdup("directory") : NULL);
+        }
+        closedir(d);
+    }
+    free(dir_part);
+    free(base_plain);
+    free(list_dir);
+}
+
+/** Known directories from the `z` frecency store, for `z` completion.
+ *  The store format is owned by the navigation code; tolerate the
+ *  plausible shapes: a bare path per line, or tab/space separated
+ *  fields with the path in one of them. Missing file: no candidates. */
+static void complete_known_dirs(const char *word, CandVec *out)
+{
+    char *path = NULL;
+    const char *override = getenv("CRUSH_DIRS_FILE");
+    if (override && *override)
+        path = xstrdup(override);
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (!path && xdg && *xdg) {
+        char *dir = path_join(xdg, "crush");
+        path = path_join(dir, "dirs");
+        free(dir);
+    } else if (!path) {
+        const char *home = home_dir();
+        if (!home)
+            return;
+        char *p1 = path_join(home, ".local/share/crush");
+        path = path_join(p1, "dirs");
+        free(p1);
+    }
+    struct stat pst;
+    if (stat(path, &pst) != 0 || !S_ISREG(pst.st_mode)) {
+        free(path);
+        return; /* missing, or a FIFO: never block completion */
+    }
+    FILE *f = fopen(path, "re");
+    free(path);
+    if (!f)
+        return;
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    int lines = 0;
+    while (lines++ < 10000 && (n = getline(&line, &cap, f)) > 0) {
+        if (n > 8192)
+            continue;
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+            line[--n] = '\0';
+        /* Locate the path: first '/' that starts a field. */
+        char *p = line;
+        if (p[0] != '/') {
+            p = NULL;
+            for (char *q = line; *q; q++) {
+                if ((*q == '\t' || *q == ' ') && q[1] == '/') {
+                    p = q + 1;
+                    break;
+                }
+            }
+            if (!p)
+                continue;
+        }
+        char *tab = strchr(p, '\t');
+        if (tab)
+            *tab = '\0';
+        struct stat st;
+        if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode))
+            continue; /* stale entry */
+        const char *base = strrchr(p, '/');
+        base = base ? base + 1 : p;
+        if (!*word || ci_starts_with(p, word) || ci_contains(base, word)) {
+            StrBuf b = {0};
+            char *esc = escape_name(p);
+            sb_puts(&b, esc);
+            free(esc);
+            if (b.len == 0 || b.buf[b.len - 1] != '/')
+                sb_putc(&b, '/');
+            cand_push(out, sb_steal(&b), COMPLETION_DIRECTORY,
+                      xstrdup("known directory"));
+        }
+    }
+    free(line);
+    fclose(f);
+}
+
+/* ------------------------------------------------------------------ */
+/* Context: git branches (no fork: read .git/refs)                     */
+/* ------------------------------------------------------------------ */
+
+/** Find the .git directory for cwd, walking up; NULL outside a repo.
+ *  Handles the worktree/submodule "gitdir: <path>" file form. */
+static char *find_git_dir(void)
+{
+    char dir[4096];
+    if (!getcwd(dir, sizeof(dir)))
+        return NULL;
+    for (;;) {
+        char *git = path_join(dir, ".git");
+        struct stat st;
+        if (stat(git, &st) == 0 && S_ISDIR(st.st_mode))
+            return git;
+        FILE *f = stat(git, &st) == 0 && S_ISREG(st.st_mode)
+                      ? fopen(git, "re") : NULL;
+        if (f) {
+            char line[4096];
+            char *res = NULL;
+            if (fgets(line, sizeof(line), f) &&
+                strncmp(line, "gitdir:", 7) == 0) {
+                char *target = line + 7;
+                while (*target == ' ' || *target == '\t')
+                    target++;
+                target[strcspn(target, "\r\n")] = '\0';
+                res = target[0] == '/' ? xstrdup(target)
+                                       : path_join(dir, target);
+            }
+            fclose(f);
+            free(git);
+            return res; /* found a .git: stop walking up */
+        }
+        free(git);
+        char *slash = strrchr(dir, '/');
+        if (!slash)
+            return NULL;
+        if (slash == dir) {
+            if (dir[1] == '\0')
+                return NULL;
+            dir[1] = '\0';
+        } else {
+            *slash = '\0';
+        }
+    }
+}
+
+static void branches_under(const char *refs_dir, const char *prefix,
+                           const char *word, CandVec *out, int depth)
+{
+    if (depth > 8)
+        return;
+    DIR *d = opendir(refs_dir);
+    if (!d)
+        return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.')
+            continue;
+        char *full = path_join(refs_dir, ent->d_name);
+        StrBuf name = {0};
+        if (*prefix)
+            sb_printf(&name, "%s/", prefix);
+        sb_puts(&name, ent->d_name);
+        struct stat st;
+        if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+            branches_under(full, name.buf, word, out, depth + 1);
+        } else if (strncmp(name.buf, word, strlen(word)) == 0) {
+            cand_push_dup(out, name.buf, COMPLETION_SUBCOMMAND, "branch");
+        }
+        sb_free(&name);
+        free(full);
+    }
+    closedir(d);
+}
+
+static void complete_branches(const char *word, CandVec *out)
+{
+    char *git = find_git_dir();
+    if (!git)
+        return;
+    char *heads = path_join(git, "refs/heads");
+    branches_under(heads, "", word, out, 0);
+    free(heads);
+    /* packed-refs: "<sha> refs/heads/<name>" lines. */
+    char *packed = path_join(git, "packed-refs");
+    struct stat pst;
+    FILE *f = stat(packed, &pst) == 0 && S_ISREG(pst.st_mode)
+                  ? fopen(packed, "re") : NULL;
+    free(packed);
+    if (f) {
+        char *line = NULL;
+        size_t cap = 0;
+        int lines = 0;
+        while (lines++ < 100000 && getline(&line, &cap, f) > 0) {
+            char *ref = strstr(line, "refs/heads/");
+            if (!ref || ref == line)
+                continue;
+            char *name = ref + strlen("refs/heads/");
+            name[strcspn(name, "\r\n")] = '\0';
+            if (strncmp(name, word, strlen(word)) == 0)
+                cand_push_dup(out, name, COMPLETION_SUBCOMMAND, "branch");
+        }
+        free(line);
+        fclose(f);
+    }
+    /* The current branch, even if unborn (no ref file yet). */
+    char *head = path_join(git, "HEAD");
+    f = stat(head, &pst) == 0 && S_ISREG(pst.st_mode)
+            ? fopen(head, "re") : NULL;
+    free(head);
+    if (f) {
+        char line[512];
+        if (fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\r\n")] = '\0';
+            const char *prefix = "ref: refs/heads/";
+            if (strncmp(line, prefix, strlen(prefix)) == 0 &&
+                strncmp(line + strlen(prefix), word, strlen(word)) == 0)
+                cand_push_dup(out, line + strlen(prefix),
+                              COMPLETION_SUBCOMMAND, "current branch");
+        }
+        fclose(f);
+    }
+    free(git);
+}
+
+/* ------------------------------------------------------------------ */
+/* Context: command names                                              */
+/* ------------------------------------------------------------------ */
+
+static void complete_command(const char *word, CandVec *out)
+{
+    size_t plen = strlen(word);
+    for (int i = 0; builtin_names[i]; i++)
+        if (strncmp(builtin_names[i], word, plen) == 0)
+            cand_push_dup(out, builtin_names[i], COMPLETION_BUILTIN,
+                          builtin_description(builtin_names[i]));
+    for (Alias *a = g_aliases; a; a = a->next) {
+        if (strncmp(a->name, word, plen) == 0) {
+            StrBuf d = {0};
+            sb_printf(&d, "alias for %s", a->value ? a->value : "");
+            cand_push_dup(out, a->name, COMPLETION_ALIAS, d.buf);
+            sb_free(&d);
+        }
+    }
+
+    const char *path = getenv("PATH");
+    if (!path)
+        return;
+    char *copy = xstrdup(path);
+    /* Manual split: an empty PATH element means ".". */
+    for (char *dir = copy; dir;) {
+        char *colon = strchr(dir, ':');
+        if (colon) *colon = '\0';
+        char *next = colon ? colon + 1 : NULL;
+        if (!*dir)
+            dir = (char *)".";
+        DIR *d = opendir(dir);
+        if (!d) {
+            dir = next;
+            continue;
+        }
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            const char *name = ent->d_name;
+            if (strncmp(name, word, plen) != 0)
+                continue;
+            char *full = path_join(dir, name);
+            struct stat st;
+            int ok = stat(full, &st) == 0 && !S_ISDIR(st.st_mode) &&
+                     access(full, X_OK) == 0;
+            if (ok)
+                cand_push(out, escape_name(name), COMPLETION_COMMAND,
+                          xstrdup(full));
+            free(full);
+        }
+        closedir(d);
+        dir = next;
+    }
+    free(copy);
+}
+
+/* ------------------------------------------------------------------ */
+/* Context detection                                                   */
+/* ------------------------------------------------------------------ */
+
+/** Is this segment word a VAR=value assignment prefix? */
+static int is_assignment(const char *w, size_t len)
+{
+    if (len == 0 || !(w[0] == '_' || (w[0] >= 'A' && w[0] <= 'Z') ||
+                      (w[0] >= 'a' && w[0] <= 'z')))
+        return 0;
+    for (size_t i = 1; i < len; i++) {
+        if (w[i] == '=')
+            return 1;
+        if (!(w[i] == '_' || (w[i] >= 'A' && w[i] <= 'Z') ||
+              (w[i] >= 'a' && w[i] <= 'z') || (w[i] >= '0' && w[i] <= '9')))
+            return 0;
+    }
+    return 0;
+}
+
+typedef struct {
+    StrVec words;     /* previous words in this command segment */
+    int command_idx;  /* index of the command word, -1 = completing it */
+} Segment;
+
+/** Split the text before the word into segment words and locate the
+ *  command word, skipping assignments and prefix commands. */
+static void analyse_segment(const char *line, int word_start,
+                            Segment *seg)
+{
+    memset(seg, 0, sizeof(*seg));
+    seg->command_idx = -1;
+    /* Last command boundary outside quotes. */
+    int boundary = 0;
+    char quote = 0;
+    for (int i = 0; i < word_start; i++) {
+        char c = line[i];
+        if (quote) {
+            if (c == quote)
+                quote = 0;
+            else if (c == '\\' && quote == '"' && i + 1 < word_start)
+                i++;
+            continue;
+        }
+        if (c == '\'' || c == '"')
+            quote = c;
+        else if (c == '\\' && i + 1 < word_start)
+            i++;
+        else if (c == '|' || c == ';' || c == '&' || c == '(' || c == '\n')
+            boundary = i + 1;
+    }
+    int i = boundary;
+    while (i < word_start) {
+        while (i < word_start && (line[i] == ' ' || line[i] == '\t'))
+            i++;
+        if (i >= word_start)
+            break;
+        int start = i;
+        char q = 0;
+        while (i < word_start) {
+            char c = line[i];
+            if (q) {
+                if (c == q)
+                    q = 0;
+            } else if (c == '\'' || c == '"') {
+                q = c;
+            } else if (c == ' ' || c == '\t' || c == '<' || c == '>') {
+                break;
+            }
+            i++;
+        }
+        if (i == start) { /* a redirection operator: its own word */
+            while (i < word_start &&
+                   (line[i] == '<' || line[i] == '>' || line[i] == '&' ||
+                    (line[i] >= '0' && line[i] <= '9')))
+                i++;
+            if (i == start)
+                i++;
+        }
+        sv_push(&seg->words, xstrndup(line + start, (size_t)(i - start)));
+    }
+    /* Locate the command word. */
+    int expect_timeout_arg = 0;
+    for (int k = 0; k < seg->words.len; k++) {
+        const char *w = seg->words.items[k];
+        size_t len = strlen(w);
+        if (is_assignment(w, len))
+            continue;
+        if (expect_timeout_arg) {
+            expect_timeout_arg = 0;
+            int numeric = len > 0;
+            for (size_t j = 0; j < len; j++)
+                if (!(w[j] >= '0' && w[j] <= '9') && w[j] != '.' &&
+                    w[j] != 's' && w[j] != 'm' && w[j] != 'h' && w[j] != 'd')
+                    numeric = 0;
+            if (numeric)
+                continue;
+        }
+        if (strcmp(w, "timeout") == 0) {
+            expect_timeout_arg = 1;
+            continue;
+        }
+        if (strcmp(w, "sudo") == 0 || strcmp(w, "command") == 0 ||
+            strcmp(w, "env") == 0 || strcmp(w, "nice") == 0)
+            continue;
+        if (w[0] == '>' || w[0] == '<')
+            continue; /* redirection before the command */
+        seg->command_idx = k;
+        break;
+    }
+}
+
+static int word_is(const Segment *seg, int idx, const char *s)
+{
+    return idx >= 0 && idx < seg->words.len &&
+           strcmp(seg->words.items[idx], s) == 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Entry point                                                         */
+/* ------------------------------------------------------------------ */
+
+static int finish(Completion *out, CandVec *cands)
+{
+    cand_sort_dedup(cands);
+    clear_descriptions();
+    if (cands->len > 0) {
+        out->kinds = xmalloc((size_t)cands->len * sizeof(CompletionKind));
+        last_descriptions = xmalloc((size_t)cands->len * sizeof(char *));
+        last_descriptions_len = cands->len;
+        for (int i = 0; i < cands->len; i++) {
+            sv_push(&out->candidates, cands->items[i].text);
+            out->kinds[i] = cands->items[i].kind;
+            last_descriptions[i] = cands->items[i].desc;
+            cands->items[i].text = NULL;
+            cands->items[i].desc = NULL;
+        }
+        out->common_prefix = completion_common_prefix(&out->candidates);
+    }
+    cand_free(cands);
+    return out->candidates.len;
+}
+
+int complete_line(const char *line, int cursor, Completion *out)
+{
+    if (!out)
+        return 0;
+    completion_free(out);
+    if (!line)
+        return 0;
+    int linelen = (int)strlen(line);
+    if (cursor < 0)
+        cursor = 0;
+    if (cursor > linelen)
+        cursor = linelen;
+    out->replace_start = cursor;
+    out->replace_end = cursor;
+    if (!g_cfg.completion)
+        return 0;
+
+    int start = cursor;
+    while (start > 0 && !is_delim(line[start - 1]))
+        start--;
+    int end = cursor;
+    while (end < linelen && !is_delim(line[end]))
+        end++;
+    char *word = xstrndup(line + start, (size_t)(cursor - start));
+    out->replace_start = start;
+    out->replace_end = end;
+    CandVec cands = {0};
+
+    /* $VAR / ${VAR}: the $ may sit inside the word (foo$HO<TAB>). */
+    const char *dollar = strrchr(word, '$');
+    if (dollar) {
+        const char *after = dollar + 1;
+        int braced = after[0] == '{';
+        const char *prefix = braced ? after + 1 : after;
+        int valid = 1;
+        for (const char *p = prefix; *p; p++) {
+            int ok = (*p == '_') ||
+                     (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                     (*p >= '0' && *p <= '9') ||
+                     strchr("?$#@*!", *p) != NULL;
+            if (!ok)
+                valid = 0;
+        }
+        if (valid) {
+            out->replace_start = start + (int)(dollar - word);
+            complete_variable(prefix, braced, &cands);
+            free(word);
+            return finish(out, &cands);
+        }
+    }
+
+    if (word[0] == '%') {
+        complete_job(word, &cands);
+    } else if (strcmp(word, "~") == 0) {
+        cand_push_dup(&cands, "~/", COMPLETION_DIRECTORY, "home directory");
+    } else {
+        Segment seg;
+        analyse_segment(line, start, &seg);
+        const char *cmd = seg.command_idx >= 0
+                              ? seg.words.items[seg.command_idx] : NULL;
+        int arg_idx = seg.command_idx >= 0
+                          ? seg.words.len - seg.command_idx : 0;
+        /* arg_idx 1 = first argument, 2 = second, ... */
+        const char *arg1 = arg_idx >= 2
+                               ? seg.words.items[seg.command_idx + 1] : NULL;
+
+        if (cmd && (strcmp(cmd, "export") == 0 || strcmp(cmd, "unset") == 0) &&
+            !strchr(word, '=') && !strchr(word, '/')) {
+            size_t plen = strlen(word);
+            for (char **e = environ; e && *e; e++) {
+                const char *eq = strchr(*e, '=');
+                if (!eq)
+                    continue;
+                size_t nlen = (size_t)(eq - *e);
+                if (nlen >= plen && strncmp(*e, word, plen) == 0)
+                    cand_push(&cands, xstrndup(*e, nlen),
+                              COMPLETION_VARIABLE,
+                              xstrdup("environment variable"));
+            }
+        } else if (cmd && strcmp(cmd, "crush") == 0 && arg_idx == 1) {
+            complete_specs(crush_specs, word, &cands);
+        } else if (cmd && strcmp(cmd, "git") == 0 && arg_idx == 1 &&
+                   word[0] != '-') {
+            complete_specs(git_specs, word, &cands);
+        } else if (cmd && strcmp(cmd, "git") == 0 && arg_idx >= 2 && arg1 &&
+                   (strcmp(arg1, "checkout") == 0 ||
+                    strcmp(arg1, "switch") == 0 ||
+                    strcmp(arg1, "merge") == 0 ||
+                    strcmp(arg1, "rebase") == 0 ||
+                    strcmp(arg1, "branch") == 0 ||
+                    strcmp(arg1, "log") == 0 ||
+                    strcmp(arg1, "show") == 0 ||
+                    strcmp(arg1, "diff") == 0) &&
+                   word[0] != '-') {
+            complete_branches(word, &cands);
+            if (cands.len == 0)
+                complete_file(word, 0, 0, &cands);
+        } else if (cmd && strcmp(cmd, "kill") == 0 && word[0] != '%') {
+            if (word[0] == '-' || word[0] == '\0') {
+                complete_specs(signal_specs, word, &cands);
+                /* Signals are subcommand-flavoured; relabel kind so
+                 * the menu icon reads as an option, not a command. */
+                for (int i = 0; i < cands.len; i++)
+                    cands.items[i].kind = COMPLETION_UNKNOWN;
+            }
+            if (word[0] == '\0')
+                complete_job(word, &cands);
+            if (cands.len == 0 && word[0] != '-')
+                complete_file(word, 0, 0, &cands);
+        } else if (cmd && strcmp(cmd, "set") == 0 && arg_idx == 1) {
+            static const Spec set_specs[] = {
+                { "pipefail", "pipeline status from last failure" },
+                { "trace", "narrate fork/exec" },
+                { NULL, NULL }
+            };
+            complete_specs(set_specs, word, &cands);
+        } else if (cmd && strcmp(cmd, "set") == 0 && arg_idx == 2) {
+            static const Spec onoff[] = {
+                { "on", "enable" }, { "off", "disable" }, { NULL, NULL }
+            };
+            complete_specs(onoff, word, &cands);
+        } else if (cmd && strcmp(cmd, "history") == 0 && arg_idx == 1) {
+            static const Spec hist_specs[] = {
+                { "clear", "forget all history" }, { NULL, NULL }
+            };
+            complete_specs(hist_specs, word, &cands);
+        } else if (!cmd && !strchr(word, '/')) {
+            complete_command(word, &cands);
+        } else if (!cmd) {
+            complete_file(word, 0, 1, &cands); /* ./scr, /bin/l */
+        } else if (word_is(&seg, seg.command_idx, "cd")) {
+            complete_file(word, 1, 0, &cands);
+        } else if (word_is(&seg, seg.command_idx, "z")) {
+            complete_file(word, 1, 0, &cands);
+            complete_known_dirs(word, &cands);
+        } else {
+            complete_file(word, 0, 0, &cands);
+        }
+        sv_free(&seg.words);
+    }
+    free(word);
+    return finish(out, &cands);
+}
