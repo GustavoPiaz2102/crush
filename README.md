@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>crush</b> is a small, fast shell written in C.
-  The name is a crush — <code>&lt;3</code> — not crushing.
+  Make love, not war: it's a crush <code>&lt;3</code>, not crushing.
 </p>
 
 <p align="center">
