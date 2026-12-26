@@ -1,0 +1,30 @@
+# Maintainer: Gustavo Piaz da Silva <GustavoPiaz2102 on GitHub>
+pkgname=crush-shell
+pkgver=0.1.2
+pkgrel=1
+pkgdesc="A small, fast shell written in C — a crush <3, not crushing"
+arch=('x86_64' 'aarch64')
+url="https://github.com/GustavoPiaz2102/crush"
+license=('MIT')
+depends=('glibc')
+makedepends=('gcc' 'make')
+optdepends=('nerd-fonts: icons in ls, prompt and completion')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=(9547705403dba12dc60871382fbd0d7eb777847899b016fb1062e362f3774bb0)
+
+build() {
+  cd "crush-$pkgver"
+  make
+}
+
+check() {
+  cd "crush-$pkgver"
+  make test
+}
+
+package() {
+  cd "crush-$pkgver"
+  make install PREFIX=/usr DESTDIR="$pkgdir"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

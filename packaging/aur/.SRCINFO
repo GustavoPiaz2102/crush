@@ -1,0 +1,16 @@
+pkgbase = crush-shell
+	pkgdesc = A small, fast shell written in C — a crush <3, not crushing
+	pkgver = 0.1.2
+	pkgrel = 1
+	url = https://github.com/GustavoPiaz2102/crush
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = gcc
+	makedepends = make
+	depends = glibc
+	optdepends = nerd-fonts: icons in ls, prompt and completion
+	source = crush-shell-0.1.2.tar.gz::https://github.com/GustavoPiaz2102/crush/archive/refs/tags/v0.1.2.tar.gz
+	sha256sums = 9547705403dba12dc60871382fbd0d7eb777847899b016fb1062e362f3774bb0
+
+pkgname = crush-shell

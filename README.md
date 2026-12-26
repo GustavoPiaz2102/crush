@@ -41,6 +41,15 @@ make
 make install PREFIX=$HOME/.local   # or sudo make install
 ```
 
+On Arch, there's a ready `PKGBUILD` in
+[packaging/aur/](packaging/aur/) (the AUR package is on its way):
+
+```sh
+git clone https://github.com/GustavoPiaz2102/crush.git
+cd crush/packaging/aur
+makepkg -si
+```
+
 Then just run it:
 
 ```sh
