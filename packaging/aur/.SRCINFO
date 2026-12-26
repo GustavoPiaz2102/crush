@@ -1,6 +1,6 @@
 pkgbase = crush-shell
 	pkgdesc = A small, fast shell written in C — a crush <3, not crushing
-	pkgver = 0.2.0
+	pkgver = 0.2.1
 	pkgrel = 1
 	url = https://github.com/GustavoPiaz2102/crush
 	arch = x86_64

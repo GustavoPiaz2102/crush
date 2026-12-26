@@ -67,10 +67,10 @@
 
 #define CRUSH_NAME "crush"
 #define CRUSH_TAGLINE "C-based · Userland Shell"
-#define CRUSH_VERSION "0.2.0"
+#define CRUSH_VERSION "0.2.1"
 #define CRUSH_VERSION_MAJOR 0
 #define CRUSH_VERSION_MINOR 2
-#define CRUSH_VERSION_PATCH 0
+#define CRUSH_VERSION_PATCH 1
 
 /**
  * @brief Conventional exit statuses used across the shell.

@@ -314,7 +314,7 @@ run_crush -c 'help'
 expect_out_contains "help lists the builtins" "builtins:"
 expect_out_contains "help mentions jobs and wait" "wait"
 run_crush -c 'crush'
-expect_out_contains "crush builtin prints the version" "crush 0.2.0"
+expect_out_contains "crush builtin prints the version" "crush 0.2.1"
 expect_c "set trace reports and toggles" 0 "trace off
 trace on
 trace off" 'set trace; set trace on; set trace; set trace off; set trace'

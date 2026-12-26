@@ -1,6 +1,6 @@
 # Maintainer: Gustavo Piaz da Silva <GustavoPiaz2102 on GitHub>
 pkgname=crush-shell
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="A small, fast shell written in C — a crush <3, not crushing"
 arch=('x86_64' 'aarch64')
