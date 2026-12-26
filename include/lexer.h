@@ -239,6 +239,12 @@ void free_tokens(Token *toks, int n);
  */
 int lex_line_incomplete(const char *source);
 
+/** @brief Like lex_line_incomplete(), but after alias
+ *        substitution, so an alias expanding to `f()`, `;;`
+ *        or a here-doc operator still reads a complete
+ *        command before running it. */
+int lex_program_incomplete(const char *source);
+
 /**
  * @brief Source column of a token from the most recent lexing.
  * @param index Token index in the array lex_program() returned.
@@ -318,6 +324,13 @@ size_t lex_scan_dollar_paren(const char *s, int *is_arith);
  *         returns the length to the terminating NUL.
  */
 size_t lex_scan_dollar_brace(const char *s);
+
+/** @brief lex_scan_dollar_brace() for a ${...} inside double
+ *        quotes, where single quotes are literal. */
+size_t lex_scan_dollar_brace_dquote(const char *s);
+
+/** @brief Scan a $'...' ANSI-C quoted string at @p s. */
+size_t lex_scan_dollar_squote(const char *s);
 
 /**
  * @brief Scan a backquote command substitution.

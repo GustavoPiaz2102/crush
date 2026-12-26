@@ -9,6 +9,8 @@ int g_trace = 0;
 int g_should_exit = 0;
 int g_exit_code = 0;
 int g_interactive = 0;
+int g_invoked_as_sh = 0;
+int g_login_shell = 0;
 pid_t g_shell_pid = 0;
 volatile sig_atomic_t g_terminate_sig = 0;
 

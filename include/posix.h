@@ -69,7 +69,12 @@ typedef enum {
     OPT_WORD_SPLIT, /**< `set -o wordsplit`: POSIX field splitting
                          after unquoted expansion. Default off. */
     OPT_PIPEFAIL,   /**< `set -o pipefail` / `set pipefail on`. */
-    OPT_TRACE       /**< `set trace on` / --trace (g_trace). */
+    OPT_TRACE,      /**< `set trace on` / --trace (g_trace). */
+    OPT_IGNOREEOF,  /**< `set -o ignoreeof`: interactive EOF
+                         does not exit (accepted, editor-side). */
+    OPT_POSIX       /**< `set -o posix`: POSIX overlay (field
+                         splitting effective on, pipefail/trace
+                         effective off, POSIX builtin rules). */
 } ShellOption;
 
 /**
@@ -93,6 +98,8 @@ typedef struct {
     int noexec;     /**< OPT_NOEXEC. */
     int verbose;    /**< OPT_VERBOSE. */
     int word_split; /**< OPT_WORD_SPLIT. */
+    int ignoreeof;  /**< OPT_IGNOREEOF. */
+    int posix;      /**< OPT_POSIX. */
 } ShellOptions;
 
 /** @brief The shell options; see ShellOptions. */
@@ -212,6 +219,9 @@ const char *var_get(const char *name);
  *         `${VAR-word}` family consult.
  */
 int var_is_set(const char *name);
+
+/** @brief 1 when @p name is set and readonly. */
+int var_is_readonly(const char *name);
 
 /**
  * @brief Assign a variable, preserving its exported attribute.
@@ -458,6 +468,7 @@ const char *pos_get(int index);
 typedef struct ShellFunction {
     char *name;              /**< Owned function name. */
     Node *body;              /**< Owned body compound node. */
+    int line_offset;         /**< g_line_offset at definition. */
     Redir *redirs;           /**< Owned definition redirections. */
     int nredirs;             /**< Number of entries in @ref redirs. */
     struct ShellFunction *next; /**< Next function, or NULL. */
@@ -549,6 +560,8 @@ typedef enum {
  */
 typedef struct {
     TrapState state; /**< Default / ignore / run action. */
+    int initially_ignored; /**< Ignored on shell entry: POSIX
+                              says it cannot be trapped/reset. */
     char *action;    /**< Owned command string for TRAP_ACTION,
                           else NULL. Parsed afresh on each firing,
                           in the current shell context, so it sees
@@ -582,6 +595,9 @@ extern Trap g_traps[CRUSH_TRAP_MAX + 1];
  *       ERR/DEBUG/RETURN pseudo-traps.
  */
 int trap_set(int sig, const char *action);
+
+/** Record signals ignored on entry (call once at startup). */
+void trap_init_ignored(void);
 
 /**
  * @brief Read one trap entry.
@@ -651,6 +667,11 @@ int trap_pending_action_signal(void);
  */
 int trap_run_exit(int status);
 
+/** @brief Default exit/return status inside a trap action:
+ *         $? as it was immediately before the trap action.
+ *         Returns 1 and sets *@p out when applicable. */
+int trap_default_status(int *out);
+
 /**
  * @brief Reset traps for a subshell or command substitution.
  * @note Called in the forked child before running the body:
@@ -669,6 +690,12 @@ void trap_reset_for_subshell(void);
  *         SIG` line per non-default entry, re-readable as input.
  */
 int trap_print(FILE *out);
+
+/** @brief Print every trap incl. default (`trap -p`). */
+int trap_print_all(FILE *out);
+
+/** @brief Print one trap incl. default (`trap -p SIG`). */
+int trap_print_one(FILE *out, int sig);
 
 /**
  * @brief Free all trap actions (shell shutdown).
@@ -755,6 +782,8 @@ extern int g_subshell_depth; /**< Enclosing ( ... ) / $(...) forks. */
  * lines. 0 when nothing is executing.
  */
 extern int g_current_line;
+/** @brief Added to Node.line for $LINENO (script position). */
+extern int g_line_offset;
 
 /* ------------------------------------------------------------------ */
 /* getopts                                                             */

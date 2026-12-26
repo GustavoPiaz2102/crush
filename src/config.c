@@ -62,7 +62,8 @@ int config_no_config_env(void)
 
 static int config_disabled(void)
 {
-    return config_no_config_env();
+    /* Invoked as sh: no crush config at all. */
+    return g_invoked_as_sh || config_no_config_env();
 }
 
 const CrushTheme *crush_themes(int *count)
@@ -1141,12 +1142,12 @@ void config_load(void)
      * --trace flag is re-applied by crush_main() after this call. */
     g_trace = g_cfg.trace;
 
-    if (g_interactive)
+    if (g_interactive && isatty(STDIN_FILENO) && !g_invoked_as_sh)
         export_ls_colors();
 
     /* startup.crush: created/migrated and run, interactive only.
      * A legacy config.crush runs before it (see
      * config_run_startup() for the migrated-copy exception). */
-    if (g_interactive)
+    if (g_interactive && isatty(STDIN_FILENO) && !g_invoked_as_sh)
         config_run_startup();
 }

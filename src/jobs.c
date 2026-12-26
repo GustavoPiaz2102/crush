@@ -1,5 +1,6 @@
 #include "crush.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -83,6 +84,15 @@ static const struct { int sig; const char *name; } sig_names[] = {
     { SIGPIPE, "PIPE" }, { SIGALRM, "ALRM" }, { SIGTERM, "TERM" },
     { SIGCHLD, "CHLD" }, { SIGCONT, "CONT" }, { SIGSTOP, "STOP" },
     { SIGTSTP, "TSTP" }, { SIGTTIN, "TTIN" }, { SIGTTOU, "TTOU" },
+    { SIGURG, "URG" },   { SIGXCPU, "XCPU" }, { SIGXFSZ, "XFSZ" },
+    { SIGVTALRM, "VTALRM" }, { SIGPROF, "PROF" },
+    { SIGWINCH, "WINCH" }, { SIGIO, "IO" },  { SIGPWR, "PWR" },
+    { SIGSYS, "SYS" },
+#ifdef SIGSTKFLT
+    { SIGSTKFLT, "STKFLT" },
+#endif
+    { SIGIO, "POLL" }, { SIGIO, "LOST" },
+    { SIGABRT, "IOT" }, { SIGCHLD, "CLD" },
     { 0, NULL }
 };
 
@@ -94,6 +104,15 @@ const char *crush_signal_name(int sig) {
             return buf;
         }
     snprintf(buf, sizeof(buf), "SIG%d", sig);
+    return buf;
+}
+
+const char *crush_signal_name_bare(int sig) {
+    static char buf[16];
+    for (int i = 0; sig_names[i].name; i++)
+        if (sig_names[i].sig == sig)
+            return sig_names[i].name;
+    snprintf(buf, sizeof(buf), "%d", sig);
     return buf;
 }
 
@@ -116,18 +135,47 @@ int crush_signal_number(const char *name) {
 
 static pid_t shell_pgid = 0;
 
+/* Job control needs a controlling terminal, not necessarily
+ * a tty on stdin: `sh -m` reading a script from a file still
+ * puts jobs in their own process groups. Find a fd for the
+ * terminal: stdin/stderr/stdout when they are ttys, else
+ * /dev/tty. Cached; -1 when there is no terminal. */
+static int job_control_tty_fd(void) {
+    static int fd = -2;
+    if (fd != -2)
+        return fd;
+    fd = -1;
+    const int candidates[] = { STDIN_FILENO, STDERR_FILENO,
+                               STDOUT_FILENO };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]);
+         i++) {
+        if (isatty(candidates[i]) &&
+            tcgetpgrp(candidates[i]) >= 0) {
+            fd = candidates[i];
+            return fd;
+        }
+    }
+    int opened = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (opened >= 0 && tcgetpgrp(opened) >= 0)
+        fd = opened;
+    else if (opened >= 0)
+        close(opened);
+    return fd;
+}
+
 int crush_job_control_enabled(void) {
-    return g_interactive && isatty(STDIN_FILENO);
+    return shell_option_get(OPT_MONITOR) &&
+           job_control_tty_fd() >= 0;
 }
 
 void crush_terminal_give(pid_t pgid) {
     if (!crush_job_control_enabled() || pgid <= 0) return;
     if (!shell_pgid) shell_pgid = getpgrp();
-    if (g_trace) fprintf(stderr, "[trace] tcsetpgrp(0, %d)\n", (int)pgid);
+    if (shell_option_get(OPT_TRACE)) fprintf(stderr, "[trace] tcsetpgrp(0, %d)\n", (int)pgid);
     /* tcsetpgrp from a background group raises SIGTTOU; the shell
      * must survive reclaiming its own terminal. */
     void (*old)(int) = signal(SIGTTOU, SIG_IGN);
-    tcsetpgrp(STDIN_FILENO, pgid);
+    tcsetpgrp(job_control_tty_fd(), pgid);
     signal(SIGTTOU, old);
 }
 
@@ -332,6 +380,59 @@ Job *jobs_current(void) {
     return NULL;
 }
 
+Job *jobs_default(void) {
+    for (int i = g_njobs - 1; i >= 0; i--)
+        if (!g_jobs[i].done && g_meta[i].stopped)
+            return &g_jobs[i];
+    return jobs_current();
+}
+
+static Job *jobs_previous(void) {
+    Job *cur = jobs_default();
+    for (int i = g_njobs - 1; i >= 0; i--)
+        if (!g_jobs[i].done && &g_jobs[i] != cur)
+            return &g_jobs[i];
+    return NULL;
+}
+
+Job *jobs_find_spec(const char *spec) {
+    if (!spec || spec[0] != '%')
+        return NULL;
+    const char *rest = spec + 1;
+    if (*rest == '\0' || strcmp(rest, "%") == 0 ||
+        strcmp(rest, "+") == 0)
+        return jobs_default();
+    if (strcmp(rest, "-") == 0)
+        return jobs_previous();
+    char *end = NULL;
+    long id = strtol(rest, &end, 10);
+    if (end != rest && *end == '\0' && id > 0 && id <= 1000000)
+        return jobs_find((int)id);
+    int substring = rest[0] == '?';
+    const char *pat = substring ? rest + 1 : rest;
+    if (!*pat)
+        return NULL;
+    Job *found = NULL;
+    for (int i = 0; i < g_njobs; i++) {
+        int match = substring
+                        ? strstr(g_jobs[i].cmdline, pat) != NULL
+                        : strncmp(g_jobs[i].cmdline, pat,
+                                  strlen(pat)) == 0;
+        if (match) {
+            if (found)
+                return NULL; /* ambiguous */
+            found = &g_jobs[i];
+        }
+    }
+    return found;
+}
+
+void jobs_clear_for_subshell(void) {
+    jobs_free_all();
+    next_id = 1;
+    g_child_died = 0;
+}
+
 int jobs_active_count(void) {
     int n = 0;
     for (int i = 0; i < g_njobs; i++)
@@ -384,7 +485,10 @@ void jobs_reap(int report) {
         record_child(pid, st);
     }
     g_child_died = 0;
-    if (!report) return;
+    /* Death/stop reports are interactive-only: a script must
+     * not have its stderr polluted, and reported jobs must
+     * stay in the table for a later `wait`. */
+    if (!report || !g_interactive) return;
 
     for (int i = 0; i < g_njobs; i++) {
         JobMeta *m = &g_meta[i];
@@ -397,10 +501,9 @@ void jobs_reap(int report) {
             m->reported = 1;
         }
     }
-    /* A reported death leaves the table, so it is announced once.
-     * With report_deaths off, done jobs stay for jobs/wait/fg. */
-    for (int i = g_njobs - 1; i >= 0; i--)
-        if (g_jobs[i].done && g_meta[i].reported) job_remove_at(i);
+    /* Reported done jobs stay in the table so a later `wait`
+     * still returns their status; jobs_print()/wait remove
+     * them. The reported flag prevents re-announcing. */
 }
 
 /* Interruptible waits (the `wait` builtin only): a trapped signal
@@ -592,20 +695,7 @@ int jobs_wait_spec(const char *spec) {
     int idx = -1;
 
     if (spec[0] == '%') {
-        const char *rest = spec + 1;
-        if (*rest == '\0' || strcmp(rest, "%") == 0 ||
-            strcmp(rest, "+") == 0) {
-            Job *cur = jobs_current();
-            idx = job_index(cur);
-        } else {
-            char *end = NULL;
-            long id = strtol(rest, &end, 10);
-            if (end != rest && *end == '\0' && id > 0 &&
-                id <= 1000000) {
-                Job *j = jobs_find((int)id);
-                idx = job_index(j);
-            }
-        }
+        idx = job_index(jobs_find_spec(spec));
     } else {
         char *end = NULL;
         long pid = strtol(spec, &end, 10);

@@ -49,6 +49,8 @@ typedef struct {
     int xtrace;             /**< -x: set OPT_XTRACE at startup. */
     int show_help;          /**< --help / -h was given. */
     int show_version;       /**< --version / -V was given. */
+    int interactive;        /**< -i: force interactive semantics. */
+    int login;              /**< -l: login shell. */
     int read_stdin;         /**< -s: read commands from stdin,
                                  remaining args are $1..$n. */
     const char *command;    /**< -c argument, or NULL. */

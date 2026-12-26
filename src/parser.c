@@ -305,6 +305,7 @@ static int parse_redir(Parser *p, Node *node) {
         Redir *r = node_new_redir(node);
         r->kind = REDIR_DUP;
         r->fd = t->fd;
+        r->input = t->input;
         r->from_fd = t->from_fd;
         p->pos++;
         return 0;
@@ -572,6 +573,29 @@ static Node *parse_for(Parser *p, int trailing_redirs) {
                cur(p)->type == T_NEWLINE) {
         p->pos++;
         skip_newlines(p);
+        if (is_word(cur(p), "in")) {
+            /* for v #comment \n in words; do ... */
+            node->has_words = 1;
+            p->pos++;
+            for (;;) {
+                const Token *t = cur(p);
+                if (t->type == T_WORD) {
+                    if (check_word(p, p->pos) < 0)
+                        goto fail;
+                    node_add_word(node, t->text);
+                    p->pos++;
+                } else if (t->type == T_SEMI ||
+                           t->type == T_NEWLINE) {
+                    p->pos++;
+                    break;
+                } else {
+                    error_unexpected(p, "a word, ';' or a newline "
+                                        "in the for-loop list");
+                    goto fail;
+                }
+            }
+            skip_newlines(p);
+        }
     } else if (!is_word(cur(p), "do")) {
         if (cur(p)->type == T_END)
             parse_error(p, p->pos, 1,

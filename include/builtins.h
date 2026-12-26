@@ -190,6 +190,22 @@ int is_builtin(const char *name);
  */
 int is_special_builtin(const char *name);
 
+/** @brief 1 for special + intrinsic regular builtins, which
+ *         run without a PATH lookup even in POSIX mode. */
+int is_intrinsic_builtin(const char *name);
+
+/** @brief 1 for crush-only builtins (z, ls is not one, abbr,
+ *         history, ...), which must not shadow PATH in POSIX
+ *         mode. */
+int is_crush_only_builtin(const char *name);
+
+/** @brief Search @p path (or $PATH when NULL) for @p name.
+ *         Caller frees; NULL when not found/executable. */
+char *crush_search_path(const char *name, const char *path);
+
+/** @brief Default PATH for `command -p` (confstr _CS_PATH). */
+const char *crush_default_path(void);
+
 /**
  * @brief Run a builtin by name.
  * @param argv Expanded, NULL-terminated argument vector;

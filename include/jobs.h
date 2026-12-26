@@ -89,6 +89,13 @@ Job *jobs_find(int id);
  */
 Job *jobs_current(void);
 
+/** Most recent stopped job, else most recent unfinished. */
+Job *jobs_default(void);
+/** Resolve %n, %%, %+, %-, %string, %?string; NULL if none/ambiguous. */
+Job *jobs_find_spec(const char *spec);
+/** Clear table/cache in a forked subshell (jobs not inherited). */
+void jobs_clear_for_subshell(void);
+
 /**
  * @brief Wait in the foreground for a job to finish (`fg`).
  * @param job Job to wait for; must be a live table entry.
@@ -278,6 +285,9 @@ void jobs_notify_stopped(const Job *job);
  *         next call; copy it if it must outlive that.
  */
 const char *crush_signal_name(int sig);
+
+/** @brief Bare signal name without SIG prefix (kill -l, trap). */
+const char *crush_signal_name_bare(int sig);
 
 /**
  * @brief Parse a signal name or number, for `kill -TERM` and friends.

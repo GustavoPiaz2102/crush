@@ -118,6 +118,13 @@ extern int g_exit_code;
  */
 extern int g_interactive;
 
+/** @brief 1 when invoked as `sh`/`-sh` (basename of argv[0]):
+ *        POSIX mode, no crush config/startup/history/greeting. */
+extern int g_invoked_as_sh;
+
+/** @brief 1 for a login shell (argv[0] starts with '-'). */
+extern int g_login_shell;
+
 /**
  * @brief The shell process's own pid; what `$$` expands to.
  *        Recorded at startup so subshell children still report the

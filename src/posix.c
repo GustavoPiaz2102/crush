@@ -44,6 +44,8 @@ int shell_option_get(ShellOption opt) {
     case OPT_WORD_SPLIT: return g_shell_opts.word_split;
     case OPT_PIPEFAIL:   return g_pipefail;
     case OPT_TRACE:      return g_trace;
+    case OPT_IGNOREEOF:  return g_shell_opts.ignoreeof;
+    case OPT_POSIX:      return g_shell_opts.posix;
     }
     return 0;
 }
@@ -65,6 +67,24 @@ void shell_option_set(ShellOption opt, int on) {
     case OPT_WORD_SPLIT: g_shell_opts.word_split = on; break;
     case OPT_PIPEFAIL:   g_pipefail = on; break;
     case OPT_TRACE:      g_trace = on; break;
+    case OPT_IGNOREEOF:  g_shell_opts.ignoreeof = on; break;
+    case OPT_POSIX: {
+        static int saved_word_split, saved_pipefail, saved_trace;
+        if (on && !g_shell_opts.posix) {
+            saved_word_split = g_shell_opts.word_split;
+            saved_pipefail = g_pipefail;
+            saved_trace = g_trace;
+            g_shell_opts.word_split = 1;
+            g_pipefail = 0;
+            g_trace = 0;
+        } else if (!on && g_shell_opts.posix) {
+            g_shell_opts.word_split = saved_word_split;
+            g_pipefail = saved_pipefail;
+            g_trace = saved_trace;
+        }
+        g_shell_opts.posix = on;
+        break;
+    }
     }
 }
 
@@ -84,6 +104,8 @@ const char *shell_option_name(ShellOption opt) {
     case OPT_WORD_SPLIT: return "wordsplit";
     case OPT_PIPEFAIL:   return "pipefail";
     case OPT_TRACE:      return "trace";
+    case OPT_IGNOREEOF:  return "ignoreeof";
+    case OPT_POSIX:      return "posix";
     }
     return "unknown";
 }
@@ -91,7 +113,7 @@ const char *shell_option_name(ShellOption opt) {
 int shell_option_from_name(const char *name, ShellOption *out) {
     if (!name)
         return -1;
-    for (int opt = OPT_ERREXIT; opt <= OPT_TRACE; opt++) {
+    for (int opt = OPT_ERREXIT; opt <= OPT_POSIX; opt++) {
         if (strcmp(name, shell_option_name((ShellOption)opt)) == 0) {
             if (out)
                 *out = (ShellOption)opt;
@@ -219,7 +241,10 @@ void var_init_from_environ(void) {
             for (int j = 1; shape && name[j]; j++)
                 shape = isalnum((unsigned char)name[j]) ||
                         name[j] == '_';
-            if (shape && !var_find(name))
+            /* IFS is not imported from the environment in sh
+             * mode (POSIX security rule); the seed below wins. */
+            if (shape && !var_find(name) &&
+                !(g_invoked_as_sh && strcmp(name, "IFS") == 0))
                 var_set_raw(name, eq + 1, 1, 0);
             free(name);
         }
@@ -301,6 +326,11 @@ int var_is_set(const char *name) {
     if (strcmp(name, "LINENO") == 0 || strcmp(name, "RANDOM") == 0)
         return 1;
     return var_find(name) != NULL;
+}
+
+int var_is_readonly(const char *name) {
+    Var *v = var_find(name);
+    return v && v->readonly;
 }
 
 int var_set(const char *name, const char *value) {
@@ -712,12 +742,14 @@ int function_define(const char *name, const Node *body,
     Redir *redirs_copy = redirs_clone(redirs, nredirs);
     if (fn) {
         function_retire(fn->body, fn->redirs, fn->nredirs, NULL);
+        fn->line_offset = g_line_offset;
         fn->body = body_copy;
         fn->redirs = redirs_copy;
         fn->nredirs = nredirs;
     } else {
         fn = xmalloc(sizeof(ShellFunction));
         fn->name = xstrdup(name);
+        fn->line_offset = g_line_offset;
         fn->body = body_copy;
         fn->redirs = redirs_copy;
         fn->nredirs = nredirs;
@@ -783,7 +815,23 @@ void function_free_all(void) {
 Trap g_traps[CRUSH_TRAP_MAX + 1];
 static volatile sig_atomic_t g_trap_pending[CRUSH_TRAP_MAX + 1];
 static int g_trap_running = 0;
+static int g_trap_entry_status = 0;
+static int g_trap_entry_depth = -1;
+
+int trap_default_status(int *out) {
+    if (g_trap_running > 0 &&
+        g_subshell_depth == g_trap_entry_depth) {
+        *out = g_trap_entry_status;
+        return 1;
+    }
+    return 0;
+}
 static int g_exit_trap_ran = 0;
+/* Snapshot of parent traps for `trap` printing in a command
+ * substitution, where actions are reset but the listing must
+ * still show them (POSIX). */
+static Trap g_trap_snapshot[CRUSH_TRAP_MAX + 1];
+static int g_trap_snapshot_valid = 0;
 
 static void trap_handler(int sig) {
     if (sig >= 1 && sig <= CRUSH_TRAP_MAX)
@@ -804,12 +852,29 @@ static void trap_reset_disposition(int sig) {
     shell_restore_signal(sig);
 }
 
+void trap_init_ignored(void) {
+    for (int sig = 1; sig <= CRUSH_TRAP_MAX; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP || sig == SIGCHLD)
+            continue;
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        if (sigaction(sig, NULL, &sa) == 0 &&
+            sa.sa_handler == SIG_IGN) {
+            g_traps[sig].state = TRAP_IGNORE;
+            g_traps[sig].initially_ignored = 1;
+        }
+    }
+}
+
 int trap_set(int sig, const char *action) {
     if (sig < 0 || sig > CRUSH_TRAP_MAX)
         return -1;
     if (sig == SIGKILL || sig == SIGSTOP)
         return -1;
     Trap *trap = &g_traps[sig];
+    if (sig > 0 && trap->initially_ignored)
+        return 0; /* ignored on entry: cannot trap or reset */
+    g_trap_snapshot_valid = 0;
     free(trap->action);
     trap->action = NULL;
     g_trap_pending[sig] = 0;
@@ -852,9 +917,15 @@ static int trap_run_action(const char *action) {
     FlowKind saved_flow = g_flow;
     int saved_count = g_flow_count;
     int saved_flow_status = g_flow_status;
+    int saved_entry = g_trap_entry_status;
+    int saved_depth = g_trap_entry_depth;
+    g_trap_entry_status = saved_status;
+    g_trap_entry_depth = g_subshell_depth;
     g_trap_running++;
     int status = run_line(action);
     g_trap_running--;
+    g_trap_entry_status = saved_entry;
+    g_trap_entry_depth = saved_depth;
     g_last_status = saved_status;
     if (saved_flow != FLOW_NONE) {
         g_flow = saved_flow;
@@ -910,9 +981,15 @@ int trap_run_exit(int status) {
     int saved_should_exit = g_should_exit;
     g_should_exit = 0;
     g_last_status = status; /* `exit` with no argument reads $? */
+    int saved_entry = g_trap_entry_status;
+    int saved_depth = g_trap_entry_depth;
+    g_trap_entry_status = status;
+    g_trap_entry_depth = g_subshell_depth;
     g_trap_running++;
     run_line(action);
     g_trap_running--;
+    g_trap_entry_status = saved_entry;
+    g_trap_entry_depth = saved_depth;
     free(action);
     if (g_should_exit) {
         int code = g_exit_code;
@@ -924,6 +1001,15 @@ int trap_run_exit(int status) {
 }
 
 void trap_reset_for_subshell(void) {
+    for (int sig = 0; sig <= CRUSH_TRAP_MAX; sig++) {
+        g_trap_snapshot[sig].state = g_traps[sig].state;
+        g_trap_snapshot[sig].initially_ignored =
+            g_traps[sig].initially_ignored;
+        g_trap_snapshot[sig].action =
+            g_traps[sig].action ? xstrdup(g_traps[sig].action)
+                                : NULL;
+    }
+    g_trap_snapshot_valid = 1;
     for (int sig = 0; sig <= CRUSH_TRAP_MAX; sig++) {
         g_trap_pending[sig] = 0;
         if (g_traps[sig].state == TRAP_ACTION) {
@@ -939,23 +1025,52 @@ void trap_reset_for_subshell(void) {
     g_exit_trap_ran = 0;
 }
 
-int trap_print(FILE *out) {
-    for (int sig = 0; sig <= CRUSH_TRAP_MAX; sig++) {
-        const Trap *trap = &g_traps[sig];
-        if (trap->state == TRAP_DEFAULT)
-            continue;
-        const char *name = sig == 0 ? "EXIT" : sigabbrev_np(sig);
-        char numeric[16];
-        if (!name) {
-            snprintf(numeric, sizeof(numeric), "%d", sig);
-            name = numeric;
-        }
-        fputs("trap -- ", out);
+static void trap_print_entry(FILE *out, int sig, const Trap *trap) {
+    const char *name = sig == 0 ? "EXIT" : sigabbrev_np(sig);
+    char numeric[16];
+    if (!name) {
+        snprintf(numeric, sizeof(numeric), "%d", sig);
+        name = numeric;
+    }
+    fputs("trap -- ", out);
+    if (trap->state == TRAP_DEFAULT)
+        fputc('-', out);
+    else
         print_quoted(out, trap->state == TRAP_IGNORE
                               ? ""
                               : trap->action);
-        fprintf(out, " %s\n", name);
+    fprintf(out, " %s\n", name);
+}
+
+static const Trap *trap_effective(int sig) {
+    if (g_trap_snapshot_valid)
+        return &g_trap_snapshot[sig];
+    return &g_traps[sig];
+}
+
+int trap_print(FILE *out) {
+    for (int sig = 0; sig <= CRUSH_TRAP_MAX; sig++) {
+        const Trap *trap = trap_effective(sig);
+        if (trap->state == TRAP_DEFAULT)
+            continue;
+        trap_print_entry(out, sig, trap);
     }
+    return 0;
+}
+
+int trap_print_all(FILE *out) {
+    for (int sig = 0; sig < 32; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP)
+            continue;
+        trap_print_entry(out, sig, trap_effective(sig));
+    }
+    return 0;
+}
+
+int trap_print_one(FILE *out, int sig) {
+    if (sig < 0 || sig > CRUSH_TRAP_MAX)
+        return 1;
+    trap_print_entry(out, sig, trap_effective(sig));
     return 0;
 }
 
@@ -981,6 +1096,7 @@ int g_loop_depth = 0;
 int g_function_depth = 0;
 int g_subshell_depth = 0;
 int g_current_line = 0;
+int g_line_offset = 0;
 
 void flow_set(FlowKind kind, int count, int status) {
     g_flow = kind;
@@ -997,6 +1113,22 @@ void flow_clear(void) {
 /* ------------------------------------------------------------------ */
 /* getopts                                                             */
 /* ------------------------------------------------------------------ */
+
+/* OPTARG/OPTIND assignment for getopts: -1 when readonly, so
+ * the builtin can fail instead of silently succeeding. A NULL
+ * value unsets OPTARG (POSIX: no argument / unknown option in
+ * non-silent mode / end of options). */
+static int getopts_set_optarg(const char *value) {
+    if (!value)
+        return var_unset("OPTARG");
+    return var_set("OPTARG", value);
+}
+
+static int getopts_set_optind(int idx) {
+    char num[32];
+    snprintf(num, sizeof(num), "%d", idx);
+    return var_set("OPTIND", num);
+}
 
 int crush_getopts(const char *optstring, char **argv, int argc) {
     if (!optstring)
@@ -1022,12 +1154,15 @@ int crush_getopts(const char *optstring, char **argv, int argc) {
 
     if (g_getopts_char == 0) {
         if (idx >= argc || !argv[idx] || argv[idx][0] != '-' ||
-            argv[idx][1] == '\0')
+            argv[idx][1] == '\0') {
+            if (getopts_set_optarg(NULL) < 0)
+                return -2;
             return -1;
+        }
         if (strcmp(argv[idx], "--") == 0) {
-            char num[32];
-            snprintf(num, sizeof(num), "%d", idx + 2);
-            var_set("OPTIND", num);
+            if (getopts_set_optind(idx + 2) < 0 ||
+                getopts_set_optarg(NULL) < 0)
+                return -2;
             return -1;
         }
         g_getopts_char = 1;
@@ -1046,16 +1181,15 @@ int crush_getopts(const char *optstring, char **argv, int argc) {
     int next_char = g_getopts_char + 1;
     int cluster_done = argv[idx][next_char] == '\0';
 
-    char num[32];
     char letter[2] = {(char)c, '\0'};
 
     if (!found) {
         if (!silent && opterr)
             fprintf(stderr,
                     "crush: getopts: illegal option -- '%c'\n", c);
-        var_set("OPTARG", silent ? letter : "");
-        snprintf(num, sizeof(num), "%d", idx + 2);
-        var_set("OPTIND", num);
+        if (getopts_set_optarg(silent ? letter : NULL) < 0 ||
+            getopts_set_optind(idx + 2) < 0)
+            return -2;
         g_getopts_idx = idx;
         g_getopts_char = cluster_done ? 0 : next_char;
         return '?';
@@ -1063,21 +1197,21 @@ int crush_getopts(const char *optstring, char **argv, int argc) {
     if (found[1] == ':') {
         /* Option takes an argument. */
         if (!cluster_done) {
-            var_set("OPTARG", argv[idx] + next_char);
-            snprintf(num, sizeof(num), "%d", idx + 2);
-            var_set("OPTIND", num);
+            if (getopts_set_optarg(argv[idx] + next_char) < 0 ||
+                getopts_set_optind(idx + 2) < 0)
+                return -2;
         } else if (idx + 1 < argc && argv[idx + 1]) {
-            var_set("OPTARG", argv[idx + 1]);
-            snprintf(num, sizeof(num), "%d", idx + 3);
-            var_set("OPTIND", num);
+            if (getopts_set_optarg(argv[idx + 1]) < 0 ||
+                getopts_set_optind(idx + 3) < 0)
+                return -2;
         } else {
             if (!silent && opterr)
                 fprintf(stderr,
                         "crush: getopts: option requires an "
                         "argument -- '%c'\n", c);
-            var_set("OPTARG", silent ? letter : "");
-            snprintf(num, sizeof(num), "%d", idx + 2);
-            var_set("OPTIND", num);
+            if (getopts_set_optarg(silent ? letter : NULL) < 0 ||
+                getopts_set_optind(idx + 2) < 0)
+                return -2;
             g_getopts_idx = idx;
             g_getopts_char = 0;
             /* Silent mode distinguishes a missing argument
@@ -1088,12 +1222,13 @@ int crush_getopts(const char *optstring, char **argv, int argc) {
         g_getopts_char = 0;
         return c;
     }
-    var_set("OPTARG", "");
+    if (getopts_set_optarg(NULL) < 0)
+        return -2;
     /* OPTIND advances past this argument even mid-cluster (dash);
      * the internal character index tracks the cluster. Assigning
      * OPTIND reset that index via var_set, so restore it after. */
-    snprintf(num, sizeof(num), "%d", idx + 2);
-    var_set("OPTIND", num);
+    if (getopts_set_optind(idx + 2) < 0)
+        return -2;
     g_getopts_idx = idx;
     g_getopts_char = cluster_done ? 0 : next_char;
     return c;

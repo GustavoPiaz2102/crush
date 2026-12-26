@@ -253,9 +253,16 @@ static int nounset_on(void) { return shell_option_get(OPT_NOUNSET); }
 static size_t exp_tilde_prefix(Exp *e, const char *raw) {
     if (raw[0] != '~') return 0;
     if (raw[1] == '/' || raw[1] == ':' || raw[1] == '\0') {
-        const char *home = home_dir();
+        /* Unnamed tilde is $HOME (the shell variable, exported
+         * or not); unset HOME leaves the tilde literal, empty
+         * HOME expands to nothing. */
+        const char *home = var_get("HOME");
         if (!home) return 0;
-        field_puts(e, home, F_LITERAL);
+        size_t hlen = strlen(home);
+        if (raw[1] == '/' && hlen > 0 && home[hlen - 1] == '/')
+            hlen--; /* ~/x with HOME=/foo/ is /foo/x, not /foo//x */
+        for (size_t k = 0; k < hlen; k++)
+            field_putc(e, home[k], F_LITERAL);
         if (!*home) field_anchor(e);
         return 1;
     }
@@ -273,7 +280,14 @@ static size_t exp_tilde_prefix(Exp *e, const char *raw) {
     struct passwd *pw = getpwnam(user);
     free(user);
     if (!pw || !pw->pw_dir) return 0; /* unknown user: literal */
-    field_puts(e, pw->pw_dir, F_LITERAL);
+    {
+        size_t hlen = strlen(pw->pw_dir);
+        if (raw[1 + ulen] == '/' && hlen > 0 &&
+            pw->pw_dir[hlen - 1] == '/')
+            hlen--;
+        for (size_t k = 0; k < hlen; k++)
+            field_putc(e, pw->pw_dir[k], F_LITERAL);
+    }
     return 1 + ulen;
 }
 
@@ -317,10 +331,11 @@ static void expand_at_star(Exp *e, int is_at) {
         }
         return;
     }
-    if (is_at && e->split_maybe && !e->value_mode &&
-        e->mode == MODE_WORD) {
-        /* Unquoted $@ with splitting: separate fields, each
-         * still subject to IFS splitting; empty ones vanish. */
+    if (e->split_maybe && !e->value_mode &&
+        e->mode == MODE_WORD && !exp_quoted(e)) {
+        /* Unquoted $@ and $* with splitting: separate fields,
+         * each still subject to IFS splitting; empty ones
+         * vanish. With IFS empty each parameter is one field. */
         for (int i = 0; i < n; i++) {
             if (i > 0) field_new(e);
             const char *v = pos_get(i + 1);
@@ -443,6 +458,44 @@ static int class_match(const char *name, size_t len, unsigned char c) {
  * against c. Returns bytes consumed including ']', or 0 when
  * the bracket is unterminated (then '[' is a literal).
  * *matched receives the result. */
+/* Parse one bracket atom at *sp: a character, an escaped
+ * character, or a collating symbol / equivalence class
+ * ([.a.] / [=a=], single character in the C locale).
+ * Returns the character, or -1 for a character class
+ * (handled by the caller via *class_found). */
+static int bracket_atom(const char **sp, unsigned char c,
+                        int *class_found) {
+    const char *s = *sp;
+    *class_found = 0;
+    if (s[0] == '[' && s[1] == ':') {
+        const char *end = strstr(s + 2, ":]");
+        if (end) {
+            if (class_match(s + 2, (size_t)(end - (s + 2)), c))
+                *class_found = 1;
+            *sp = end + 2;
+            return -1;
+        }
+    }
+    if (s[0] == '[' && (s[1] == '.' || s[1] == '=')) {
+        char close[3] = {s[1], ']', '\0'};
+        const char *end = strstr(s + 2, close);
+        if (end && end == s + 3) {
+            *sp = end + 2;
+            return (unsigned char)s[2];
+        }
+        if (end) {
+            *sp = end + 2;
+            return -2; /* multi-char collating symbol: no match */
+        }
+    }
+    if (*s == '\\' && s[1]) {
+        *sp = s + 2;
+        return (unsigned char)s[1];
+    }
+    *sp = s + 1;
+    return (unsigned char)*s;
+}
+
 static size_t bracket_match(const char *p, unsigned char c,
                             int *matched) {
     const char *s = p + 1;
@@ -455,33 +508,19 @@ static size_t bracket_match(const char *p, unsigned char c,
     int first = 1;
     while (*s && (*s != ']' || first)) {
         first = 0;
-        if (s[0] == '[' && s[1] == ':') {
-            const char *end = strstr(s + 2, ":]");
-            if (end) {
-                if (class_match(s + 2, (size_t)(end - (s + 2)), c))
-                    found = 1;
-                s = end + 2;
-                continue;
-            }
-        }
-        unsigned char lo;
-        if (*s == '\\' && s[1]) {
-            lo = (unsigned char)s[1];
-            s += 2;
-        } else {
-            lo = (unsigned char)*s++;
+        int class_found = 0;
+        int lo = bracket_atom(&s, c, &class_found);
+        if (lo == -1) {
+            if (class_found) found = 1;
+            continue;
         }
         if (*s == '-' && s[1] && s[1] != ']') {
             s++; /* past '-' */
-            unsigned char hi;
-            if (*s == '\\' && s[1]) {
-                hi = (unsigned char)s[1];
-                s += 2;
-            } else {
-                hi = (unsigned char)*s++;
-            }
-            if (lo <= c && c <= hi) found = 1;
-        } else if (c == lo) {
+            int hi_class = 0;
+            int hi = bracket_atom(&s, c, &hi_class);
+            if (lo >= 0 && hi >= 0 && lo <= c && c <= hi)
+                found = 1;
+        } else if (lo >= 0 && c == lo) {
             found = 1;
         }
     }
@@ -854,7 +893,9 @@ static void expand_braced(Exp *e, const char *p, const char **pp) {
     /* Find the matching '}' via the shared scanner: rewind to
      * the '$' so lex_scan_dollar_brace sees the construct. */
     const char *dollar = p - 2;
-    size_t span = lex_scan_dollar_brace(dollar);
+    size_t span = (e->in_dquote || e->mode == MODE_DQUOTE)
+                      ? lex_scan_dollar_brace_dquote(dollar)
+                      : lex_scan_dollar_brace(dollar);
     size_t total = strlen(dollar);
     if (span == 0 || span > total || dollar[span - 1] != '}') {
         field_putc(e, '$', F_LITERAL);
@@ -964,8 +1005,10 @@ static void expand_braced(Exp *e, const char *p, const char **pp) {
                               name);
                 } else {
                     char *assigned = exp_word_part_string(e, word);
-                    if (!e->error && var_set(name, assigned) < 0)
+                    if (!e->error && var_set(name, assigned) < 0) {
                         exp_error(e, "%s: readonly variable", name);
+                        expansion_fatal();
+                    }
                     if (!e->error) exp_put_result(e, assigned);
                     free(assigned);
                 }
@@ -1143,6 +1186,119 @@ static void exp_cmd_subst(Exp *e, const char *text) {
 static void expand_dollar(Exp *e, const char **pp) {
     const char *p = *pp;
     char next = p[1];
+    if (next == '\'' && e->mode == MODE_WORD && !e->in_dquote) {
+        /* $'...' ANSI-C quoting. */
+        const char *q = p + 2;
+        int any = 0;
+        while (*q && *q != '\'') {
+            any = 1;
+            if (*q != '\\' || !q[1]) {
+                field_putc(e, *q++, F_LITERAL);
+                continue;
+            }
+            q++;
+            char esc = *q++;
+            int value = -1;
+            switch (esc) {
+            case 'a': value = '\a'; break;
+            case 'b': value = '\b'; break;
+            case 'e': case 'E': value = 27; break;
+            case 'f': value = '\f'; break;
+            case 'n': value = '\n'; break;
+            case 'r': value = '\r'; break;
+            case 't': value = '\t'; break;
+            case 'v': value = '\v'; break;
+            case '\\': value = '\\'; break;
+            case '\'': value = '\''; break;
+            case '"': value = '"'; break;
+            case '?': value = '?'; break;
+            case 'x': {
+                int v = 0, digits = 0;
+                while (digits < 2 && isxdigit((unsigned char)*q)) {
+                    v = v * 16 + (isdigit((unsigned char)*q)
+                                       ? *q - '0'
+                                       : tolower((unsigned char)*q) -
+                                             'a' + 10);
+                    q++;
+                    digits++;
+                }
+                if (digits) value = v;
+                break;
+            }
+            case 'u': case 'U': {
+                int want = esc == 'u' ? 4 : 8;
+                long v = 0;
+                int digits = 0;
+                while (digits < want &&
+                       isxdigit((unsigned char)*q)) {
+                    v = v * 16 + (isdigit((unsigned char)*q)
+                                      ? *q - '0'
+                                      : tolower((unsigned char)*q) -
+                                            'a' + 10);
+                    q++;
+                    digits++;
+                }
+                if (digits) {
+                    /* Encode as UTF-8. */
+                    char utf[4];
+                    int n = 0;
+                    if (v < 0x80) utf[n++] = (char)v;
+                    else if (v < 0x800) {
+                        utf[n++] = (char)(0xC0 | (v >> 6));
+                        utf[n++] = (char)(0x80 | (v & 0x3F));
+                    } else if (v < 0x10000) {
+                        utf[n++] = (char)(0xE0 | (v >> 12));
+                        utf[n++] = (char)(0x80 | ((v >> 6) & 0x3F));
+                        utf[n++] = (char)(0x80 | (v & 0x3F));
+                    } else {
+                        utf[n++] = (char)(0xF0 | (v >> 18));
+                        utf[n++] = (char)(0x80 | ((v >> 12) & 0x3F));
+                        utf[n++] = (char)(0x80 | ((v >> 6) & 0x3F));
+                        utf[n++] = (char)(0x80 | (v & 0x3F));
+                    }
+                    for (int k = 0; k < n; k++)
+                        field_putc(e, utf[k], F_LITERAL);
+                    continue;
+                }
+                break;
+            }
+            case 'c':
+                if (*q) {
+                    if (*q == '\\' && q[1])
+                        q++; /* \c\\ is control-backslash */
+                    value = (*q == '?') ? 127
+                                         : (toupper((unsigned char)*q) & 0x1F);
+                    q++;
+                }
+                break;
+            default:
+                if (esc >= '0' && esc <= '7') {
+                    int v = esc - '0';
+                    int digits = 1;
+                    while (digits < 3 && *q >= '0' && *q <= '7') {
+                        v = v * 8 + (*q - '0');
+                        q++;
+                        digits++;
+                    }
+                    value = v & 0xFF;
+                }
+                break;
+            }
+            if (value >= 0) {
+                if (value == 0)
+                    field_anchor(e);
+                else
+                    field_putc(e, (char)value, F_LITERAL);
+            } else {
+                field_putc(e, '\\', F_LITERAL);
+                field_putc(e, esc, F_LITERAL);
+            }
+        }
+        if (*q) q++;
+        if (!any) field_anchor(e);
+        *pp = q;
+        return;
+    }
     if (next == '{') {
         expand_braced(e, p + 2, pp);
         return;
@@ -1216,10 +1372,14 @@ static void expand_backquote(Exp *e, const char **pp) {
         *pp = p + 1;
         return;
     }
+    int in_dquote = e->mode == MODE_DQUOTE ||
+                    e->mode == MODE_HEREDOC || e->in_dquote;
     StrBuf inner = {0};
     for (size_t i = 1; i + 1 < span; i++) {
         if (p[i] == '\\' && i + 2 < span &&
-            (p[i + 1] == '$' || p[i + 1] == '`' || p[i + 1] == '\\')) {
+            (p[i + 1] == '$' || p[i + 1] == '`' ||
+             p[i + 1] == '\\' ||
+             (in_dquote && p[i + 1] == '"'))) {
             sb_putc(&inner, p[i + 1]);
             i++;
         } else {
@@ -1279,7 +1439,13 @@ static void expand_text(Exp *e, const char *raw) {
             continue;
         }
         /* MODE_WORD */
-        if (c == '\'') {
+        if (c == '\'' && e->in_dquote) {
+            /* Single quotes are literal inside a double-quoted
+             * ${...} word part: "${a+a'$b'c}" keeps the quotes
+             * and still expands $b. */
+            field_putc(e, c, F_LITERAL);
+            p++;
+        } else if (c == '\'') {
             p++;
             int any = 0;
             while (*p && *p != '\'') {
@@ -1326,6 +1492,13 @@ static void expand_text(Exp *e, const char *raw) {
                 field_anchor(e);
         } else if (c == '\\' && p[1] == '\n') {
             p += 2;
+        } else if (c == '\\' && p[1] && e->in_dquote &&
+                   !strchr("$`\"\\}", p[1])) {
+            /* In a double-quoted ${...} word part a backslash
+             * is only special before $ ` " \ } and newline;
+             * otherwise it stays literal. */
+            field_putc(e, '\\', F_LITERAL);
+            p++;
         } else if (c == '\\' && p[1]) {
             field_putc(e, p[1], F_LITERAL);
             p += 2;
@@ -1504,6 +1677,7 @@ static int arith_store(Arith *a, const char *name, long long value) {
         char buf[160];
         snprintf(buf, sizeof(buf), "%s: readonly variable", name);
         arith_fail(a, buf);
+        expansion_fatal();
         return -1;
     }
     return 0;
@@ -2141,7 +2315,8 @@ typedef struct {
     int redir_heredoc;
     int heredoc_strip;
     int check_next;
-    StrVec used;
+    int repl_first; /* next word is an alias replacement's first */
+    StrVec used; /* stack of aliases currently expanding */
     int expansions;
     AliasFrame frames[64];
     int nframes;
@@ -2212,11 +2387,23 @@ static const char *alias_copy_heredoc_bodies(AliasScan *st,
 /* End of the word starting at p. */
 static const char *alias_word_end(const char *p, int in_pattern) {
     while (*p && !strchr(" \t\n|;&<>()", *p)) {
-        if (*p == '\'' || *p == '"') {
-            char quote = *p++;
-            while (*p && *p != quote) {
-                if (quote == '"' && *p == '\\' && p[1]) p++;
-                p++;
+        if (p[0] == '$' && p[1] == '\'') {
+            p += lex_scan_dollar_squote(p);
+        } else if (*p == '\'') {
+            p++;
+            while (*p && *p != '\'') p++;
+            if (*p) p++;
+        } else if (*p == '"') {
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p += 2;
+                else if (p[0] == '$' && p[1] == '(')
+                    p += lex_scan_dollar_paren(p, NULL);
+                else if (p[0] == '$' && p[1] == '{')
+                    p += lex_scan_dollar_brace_dquote(p);
+                else if (*p == '`')
+                    p += lex_scan_backquote(p);
+                else p++;
             }
             if (*p) p++;
         } else if (*p == '\\' && p[1]) {
@@ -2308,71 +2495,54 @@ static char *alias_unquote_delim(const char *word, size_t len) {
     return sb_steal(&b);
 }
 
-/* Copy a word, alias-expanding command positions inside any
- * $(...) or backquote it contains (also inside double quotes
- * and ${...}). Arithmetic $((...)) is copied verbatim. */
+/* Copy a word verbatim, except that backslash-newline line
+ * continuations outside single quotes are removed (they join
+ * the word). Command substitutions and backquotes are copied
+ * as-is: they are re-scanned by run_line() when they execute,
+ * so aliases defined by then apply and aliases that only
+ * existed at definition time do not. */
 static void alias_copy_word(AliasScan *st, const char *word,
                             size_t len) {
     size_t i = 0;
+    int in_dquote = 0;
     while (i < len) {
         char c = word[i];
-        if (c == '\'') {
+        if (c == '"' && !in_dquote) {
+            in_dquote = 1;
+            sb_putc(&st->out, c);
+            i++;
+        } else if (c == '"' && in_dquote) {
+            in_dquote = 0;
+            sb_putc(&st->out, c);
+            i++;
+        } else if (c == '\'' && !in_dquote) {
             size_t start = i++;
             while (i < len && word[i] != '\'') i++;
             if (i < len) i++;
             sb_putn(&st->out, word + start, i - start);
+        } else if (c == '\\' && i + 1 < len && word[i + 1] == '\n') {
+            i += 2; /* line continuation: contributes nothing */
+        } else if (c == '\\' && i + 2 < len && word[i + 1] == '\r' &&
+                   word[i + 2] == '\n') {
+            i += 3;
         } else if (c == '\\' && i + 1 < len) {
             sb_putn(&st->out, word + i, 2);
             i += 2;
         } else if (c == '$' && i + 1 < len && word[i + 1] == '(') {
-            int is_arith = 0;
-            size_t span = lex_scan_dollar_paren(word + i, &is_arith);
+            size_t span = lex_scan_dollar_paren(word + i, NULL);
             if (span > len - i) span = len - i;
-            if (is_arith || span < 3 || word[i + span - 1] != ')') {
-                sb_putn(&st->out, word + i, span);
-            } else {
-                sb_puts(&st->out, "$(");
-                char *inner = xstrndup(word + i + 2, span - 3);
-                AliasScan sub = {0};
-                sub.out = st->out;
-                sub.at_cmd = 1;
-                sub.expansions = st->expansions;
-                alias_scan_text(&sub, inner);
-                st->out = sub.out;
-                st->expansions = sub.expansions;
-                sv_free(&sub.used);
-                free(sub.hd_delims);
-                free(sub.hd_strip);
-                free(inner);
-                sb_putc(&st->out, ')');
-            }
+            sb_putn(&st->out, word + i, span);
             i += span;
         } else if (c == '`') {
             size_t span = lex_scan_backquote(word + i);
             if (span > len - i) span = len - i;
-            if (span < 2 || word[i + span - 1] != '`') {
-                sb_putn(&st->out, word + i, span);
-            } else {
-                sb_putc(&st->out, '`');
-                char *inner = xstrndup(word + i + 1, span - 2);
-                AliasScan sub = {0};
-                sub.out = st->out;
-                sub.at_cmd = 1;
-                sub.expansions = st->expansions;
-                alias_scan_text(&sub, inner);
-                st->out = sub.out;
-                st->expansions = sub.expansions;
-                sv_free(&sub.used);
-                free(sub.hd_delims);
-                free(sub.hd_strip);
-                free(inner);
-                sb_putc(&st->out, '`');
-            }
+            sb_putn(&st->out, word + i, span);
             i += span;
         } else if (c == '$' && i + 1 < len && word[i + 1] == '{') {
-            size_t span = lex_scan_dollar_brace(word + i);
+            size_t span = in_dquote
+                              ? lex_scan_dollar_brace_dquote(word + i)
+                              : lex_scan_dollar_brace(word + i);
             if (span > len - i) span = len - i;
-            /* Process the interior for nested substitutions. */
             sb_puts(&st->out, "${");
             if (span >= 3)
                 alias_copy_word(st, word + i + 2, span - 3);
@@ -2401,19 +2571,107 @@ static int word_is(const char *word, size_t len, const char *s) {
     return strlen(s) == len && strncmp(word, s, len) == 0;
 }
 
+/* A word with line continuations removed, for name checks.
+ * Owned. Single-quoted continuations stay literal, so such a
+ * word never matches an alias/reserved name. */
+static char *alias_clean_word(const char *word, size_t len) {
+    StrBuf b = {0};
+    int in_sq = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (word[i] == '\'' && (i == 0 || word[i - 1] != '\\'))
+            in_sq = !in_sq;
+        if (!in_sq && word[i] == '\\' && i + 1 < len &&
+            word[i + 1] == '\n') {
+            i++;
+            continue;
+        }
+        sb_putc(&b, word[i]);
+    }
+    return sb_steal(&b);
+}
+
+static int alias_expected_keyword(AliasScan *st, const char *name) {
+    AliasFrame *top = alias_top(st);
+    if (!top)
+        return 0;
+    switch (*top) {
+    case FR_FOR_AFTER_VAR:
+        return strcmp(name, "in") == 0 || strcmp(name, "do") == 0;
+    case FR_FOR_DO:
+        return strcmp(name, "do") == 0;
+    case FR_CASE_IN:
+        return strcmp(name, "in") == 0;
+    case FR_CASE_PATTERN:
+        return strcmp(name, "esac") == 0;
+    default:
+        return 0;
+    }
+}
+
 /* Handle one word; returns nothing, state updated in st. */
 static void alias_scan_word(AliasScan *st, const char *word,
                             size_t len) {
     AliasFrame *top = alias_top(st);
+    char *clean = alias_clean_word(word, len);
+    size_t clen = strlen(clean);
+    int repl_first = st->repl_first;
+    st->repl_first = 0;
+
+    /* Alias eligibility: command position, a word after an
+     * alias ending in a blank (check_next, whatever its
+     * syntactic role), or the first word of a replacement.
+     * Reserved words in command position and keywords the
+     * grammar is expecting are not substituted. */
+    int eligible = st->at_cmd || st->check_next || repl_first;
+    if (eligible && !alias_expected_keyword(st, clean) &&
+        !(st->at_cmd && lex_is_reserved(clean))) {
+        int seen = 0;
+        for (int i = 0; i < st->used.len; i++)
+            if (strcmp(st->used.items[i], clean) == 0) seen = 1;
+        const char *val = NULL;
+        if (!seen && st->expansions < 64) {
+            val = alias_get(clean);
+            if (!val && !shell_option_get(OPT_POSIX))
+                val = crush_abbr_get(clean);
+        }
+        if (val) {
+            char *value = xstrdup(val);
+            sv_push_dup(&st->used, clean);
+            st->expansions++;
+            size_t vlen = strlen(value);
+            int trailing_blank = vlen > 0 &&
+                (value[vlen - 1] == ' ' || value[vlen - 1] == '\t');
+            /* Scan the replacement in the same state: it
+             * occupies this word's syntactic position, and
+             * whatever it ends with (operator, keyword,
+             * redirection, blank) governs the next word. */
+            st->check_next = 0;
+            st->repl_first = 1;
+            alias_scan_text(st, value);
+            st->repl_first = 0;
+            /* Pop this alias from the expanding stack. */
+            if (st->used.len > 0) {
+                free(st->used.items[--st->used.len]);
+                st->used.items[st->used.len] = NULL;
+            }
+            free(value);
+            free(clean);
+            st->check_next = trailing_blank;
+            return;
+        }
+    }
+
     if (st->after_redir) {
         alias_copy_word(st, word, len);
         if (st->redir_heredoc) {
-            char *delim = alias_unquote_delim(word, len);
+            char *delim = alias_unquote_delim(clean, clen);
             alias_queue_heredoc(st, delim, st->heredoc_strip);
             free(delim);
         }
         st->after_redir = 0;
         st->redir_heredoc = 0;
+        st->check_next = 0;
+        free(clean);
         return; /* at_cmd preserved: >log ll still expands */
     }
     if (top) {
@@ -2421,57 +2679,70 @@ static void alias_scan_word(AliasScan *st, const char *word,
         case FR_CASE_SUBJECT:
             alias_copy_word(st, word, len);
             *top = FR_CASE_IN;
+            st->at_cmd = 0;
+            st->check_next = 0;
+            free(clean);
             return;
         case FR_CASE_IN:
-            if (word_is(word, len, "in")) {
-                sb_putn(&st->out, word, len);
-                *top = FR_CASE_PATTERN;
-                return;
-            }
-            *top = FR_CASE_PATTERN;
-            /* fall through to pattern handling */
             alias_copy_word(st, word, len);
+            *top = FR_CASE_PATTERN;
+            st->at_cmd = 0;
+            st->check_next = 0;
+            free(clean);
             return;
         case FR_CASE_PATTERN:
-            if (word_is(word, len, "esac")) {
-                sb_putn(&st->out, word, len);
+            alias_copy_word(st, word, len);
+            st->at_cmd = 0;
+            if (word_is(clean, clen, "esac")) {
                 alias_pop(st);
                 st->at_cmd = 0;
-                return;
             }
-            alias_copy_word(st, word, len);
+            st->check_next = 0;
+            free(clean);
             return;
         case FR_FOR_VAR:
-            sb_putn(&st->out, word, len);
+            alias_copy_word(st, word, len);
             *top = FR_FOR_AFTER_VAR;
+            st->at_cmd = 0;
+            st->check_next = 0;
+            free(clean);
             return;
         case FR_FOR_AFTER_VAR:
-            sb_putn(&st->out, word, len);
-            if (word_is(word, len, "in")) {
+            alias_copy_word(st, word, len);
+            st->at_cmd = 0;
+            if (word_is(clean, clen, "in")) {
                 *top = FR_FOR_LIST;
-            } else if (word_is(word, len, "do")) {
+            } else if (word_is(clean, clen, "do")) {
                 alias_pop(st);
                 st->at_cmd = 1;
             }
+            st->check_next = 0;
+            free(clean);
             return;
         case FR_FOR_LIST:
             alias_copy_word(st, word, len);
+            st->at_cmd = 0;
+            st->check_next = 0;
+            free(clean);
             return;
         case FR_FOR_DO:
-            sb_putn(&st->out, word, len);
-            if (word_is(word, len, "do")) {
+            alias_copy_word(st, word, len);
+            st->at_cmd = 0;
+            if (word_is(clean, clen, "do")) {
                 alias_pop(st);
                 st->at_cmd = 1;
-                sv_free(&st->used);
             }
+            st->check_next = 0;
+            free(clean);
             return;
         case FR_FUNC_NAME:
-            sb_putn(&st->out, word, len);
+            alias_copy_word(st, word, len);
             *top = FR_FUNC_AFTER_NAME;
+            st->at_cmd = 0;
+            st->check_next = 0;
+            free(clean);
             return;
         case FR_FUNC_AFTER_NAME:
-            /* A compound opener or other word: the frame is
-             * done; process the word normally below. */
             alias_pop(st);
             st->at_cmd = 1;
             break;
@@ -2479,97 +2750,63 @@ static void alias_scan_word(AliasScan *st, const char *word,
             break; /* normal command scanning */
         }
     }
-    if (st->at_cmd && alias_is_assignment(word, len)) {
+    if (st->at_cmd && alias_is_assignment(clean, clen)) {
         alias_copy_word(st, word, len);
         st->check_next = 0;
+        free(clean);
         return; /* still expecting the command word */
     }
-    if (st->at_cmd) {
-        char *name = xstrndup(word, len);
-        int reserved = lex_is_reserved(name);
-        free(name);
-        if (reserved) {
-            sb_putn(&st->out, word, len);
-            st->check_next = 0;
-            if (word_is(word, len, "case")) {
-                alias_push(st, FR_CASE_SUBJECT);
-                st->at_cmd = 0;
-            } else if (word_is(word, len, "for")) {
-                alias_push(st, FR_FOR_VAR);
-                st->at_cmd = 0;
-            } else if (word_is(word, len, "function")) {
-                alias_push(st, FR_FUNC_NAME);
-                st->at_cmd = 0;
-            } else if (word_is(word, len, "esac")) {
-                if (top && *top == FR_CASE_BODY) alias_pop(st);
-                st->at_cmd = 0;
-            } else if (word_is(word, len, "fi") ||
-                       word_is(word, len, "done") ||
-                       word_is(word, len, "}") ||
-                       word_is(word, len, "in")) {
-                st->at_cmd = 0;
-            } else {
-                /* if elif while until then do else { ! */
-                st->at_cmd = 1;
-                sv_free(&st->used);
-            }
-            return;
-        }
-    }
-    if (st->at_cmd || st->check_next) {
-        char *name = xstrndup(word, len);
-        int seen = 0;
-        for (int i = 0; i < st->used.len; i++)
-            if (strcmp(st->used.items[i], name) == 0) seen = 1;
-        const char *val = NULL;
-        if (!seen && st->expansions < 64) {
-            val = alias_get(name);
-            if (!val) val = crush_abbr_get(name);
-        }
-        if (val) {
-            char *value = xstrdup(val);
-            sv_push(&st->used, name);
-            st->expansions++;
-            size_t vlen = strlen(value);
-            int trailing_blank = vlen > 0 &&
-                (value[vlen - 1] == ' ' || value[vlen - 1] == '\t');
-            AliasScan sub = {0};
-            sub.out = st->out;
-            sub.used = st->used;
-            sub.at_cmd = 1;
-            sub.expansions = st->expansions;
-            alias_scan_text(&sub, value);
-            st->out = sub.out;
-            st->used = sub.used;
-            st->expansions = sub.expansions;
-            free(sub.hd_delims);
-            free(sub.hd_strip);
-            free(value);
-            st->at_cmd = 0;
-            st->check_next = trailing_blank;
-            return;
-        }
-        int prefix = strcmp(name, "sudo") == 0 ||
-                     strcmp(name, "command") == 0 ||
-                     strcmp(name, "env") == 0 ||
-                     strcmp(name, "exec") == 0 ||
-                     strcmp(name, "time") == 0;
-        free(name);
+    if (st->at_cmd && lex_is_reserved(clean)) {
         alias_copy_word(st, word, len);
-        st->at_cmd = 0;
+        st->check_next = 0;
+        if (word_is(clean, clen, "case")) {
+            alias_push(st, FR_CASE_SUBJECT);
+            st->at_cmd = 0;
+        } else if (word_is(clean, clen, "for")) {
+            alias_push(st, FR_FOR_VAR);
+            st->at_cmd = 0;
+        } else if (word_is(clean, clen, "function")) {
+            alias_push(st, FR_FUNC_NAME);
+            st->at_cmd = 0;
+        } else if (word_is(clean, clen, "esac")) {
+            if (top && *top == FR_CASE_BODY) alias_pop(st);
+            st->at_cmd = 0;
+        } else if (word_is(clean, clen, "fi") ||
+                   word_is(clean, clen, "done") ||
+                   word_is(clean, clen, "}") ||
+                   word_is(clean, clen, "in")) {
+            st->at_cmd = 0;
+        } else {
+            /* if elif while until then do else { ! */
+            st->at_cmd = 1;
+        }
+        free(clean);
+        return;
+    }
+    if (st->at_cmd || st->check_next || repl_first) {
+        int prefix = strcmp(clean, "sudo") == 0 ||
+                     strcmp(clean, "command") == 0 ||
+                     strcmp(clean, "env") == 0 ||
+                     strcmp(clean, "exec") == 0 ||
+                     strcmp(clean, "time") == 0;
+        alias_copy_word(st, word, len);
+        if (st->at_cmd)
+            st->at_cmd = 0;
         st->check_next = prefix;
+        free(clean);
         return;
     }
     alias_copy_word(st, word, len);
     st->at_cmd = 0;
     st->check_next = 0;
+    free(clean);
 }
 
 static void alias_separator(AliasScan *st) {
     st->at_cmd = 1;
     st->after_redir = 0;
     st->check_next = 0;
-    sv_free(&st->used);
+    st->repl_first = 0;
 }
 
 static void alias_scan_text(AliasScan *st, const char *s) {
@@ -2582,7 +2819,12 @@ static void alias_scan_text(AliasScan *st, const char *s) {
             p++;
             continue;
         }
+        if (c == '\\' && p[1] == '\n') {
+            p += 2; /* line continuation between tokens */
+            continue;
+        }
         if (c == '#') {
+            st->repl_first = 0;
             /* Comment to end of line (only at a word boundary,
              * which is where this scanner always is). */
             while (*p && *p != '\n') sb_putc(&st->out, *p++);
@@ -2591,6 +2833,7 @@ static void alias_scan_text(AliasScan *st, const char *s) {
         if (c == '\n') {
             sb_putc(&st->out, c);
             p++;
+            st->repl_first = 0;
             if (st->hd_len > 0)
                 p = alias_copy_heredoc_bodies(st, p);
             if (top && (*top == FR_FOR_LIST ||
@@ -2598,14 +2841,16 @@ static void alias_scan_text(AliasScan *st, const char *s) {
                 *top = FR_FOR_DO;
                 st->at_cmd = 0;
                 st->check_next = 0;
-            } else if (top && *top == FR_CASE_PATTERN) {
+            } else if (top && *top != FR_CASE_BODY) {
                 st->at_cmd = 0;
+                st->check_next = 0;
             } else {
                 alias_separator(st);
             }
             continue;
         }
         if (c == ';') {
+            st->repl_first = 0;
             if (p[1] == ';' && p[2] == '&') {
                 sb_putn(&st->out, p, 3);
                 p += 3;
@@ -2613,7 +2858,6 @@ static void alias_scan_text(AliasScan *st, const char *s) {
                     *top = FR_CASE_PATTERN;
                     st->at_cmd = 0;
                     st->check_next = 0;
-                    sv_free(&st->used);
                 } else {
                     alias_separator(st);
                 }
@@ -2626,7 +2870,6 @@ static void alias_scan_text(AliasScan *st, const char *s) {
                     /* ;& falls through: still in the body */
                     st->at_cmd = p[-1] == '&';
                     st->check_next = 0;
-                    sv_free(&st->used);
                 } else {
                     alias_separator(st);
                 }
@@ -2647,6 +2890,7 @@ static void alias_scan_text(AliasScan *st, const char *s) {
             continue;
         }
         if (c == '&' && p[1] != '>') {
+            st->repl_first = 0;
             int n = p[1] == '&' ? 2 : 1;
             sb_putn(&st->out, p, (size_t)n);
             p += n;
@@ -2654,6 +2898,7 @@ static void alias_scan_text(AliasScan *st, const char *s) {
             continue;
         }
         if (c == '|') {
+            st->repl_first = 0;
             int n = p[1] == '|' ? 2 : 1;
             sb_putn(&st->out, p, (size_t)n);
             p += n;
@@ -2665,6 +2910,7 @@ static void alias_scan_text(AliasScan *st, const char *s) {
             continue;
         }
         if (c == '(') {
+            st->repl_first = 0;
             sb_putc(&st->out, c);
             p++;
             if (top && *top == FR_CASE_PATTERN) {
@@ -2677,6 +2923,7 @@ static void alias_scan_text(AliasScan *st, const char *s) {
             continue;
         }
         if (c == ')') {
+            st->repl_first = 0;
             sb_putc(&st->out, c);
             p++;
             if (top && *top == FR_CASE_PATTERN) {
@@ -2694,6 +2941,7 @@ static void alias_scan_text(AliasScan *st, const char *s) {
         int needs = 0, heredoc = 0, strip = 0;
         int redir_len = alias_redir_op(p, &needs, &heredoc, &strip);
         if (redir_len > 0) {
+            st->repl_first = 0;
             sb_putn(&st->out, p, (size_t)redir_len);
             p += redir_len;
             st->after_redir = needs;
@@ -2710,7 +2958,13 @@ static void alias_scan_text(AliasScan *st, const char *s) {
         }
         /* Function definition name() in command position: the
          * name is not an alias and the body follows the (). */
-        if (st->at_cmd && !st->after_redir &&
+        int name_is_alias = 0;
+        if (st->at_cmd && !st->after_redir) {
+            char *nm = alias_clean_word(p, (size_t)(end - p));
+            name_is_alias = alias_get(nm) != NULL;
+            free(nm);
+        }
+        if (st->at_cmd && !st->after_redir && !name_is_alias &&
             lex_is_name(p, (size_t)(end - p))) {
             const char *q = end;
             while (*q == ' ' || *q == '\t') q++;
@@ -2728,6 +2982,36 @@ static void alias_scan_text(AliasScan *st, const char *s) {
         alias_scan_word(st, p, (size_t)(end - p));
         p = end;
     }
+}
+
+int lex_program_incomplete(const char *source) {
+    /* A trailing backslash-newline joins the next physical
+     * line: not complete yet, even though alias expansion
+     * removes the continuation and the rest parses. */
+    size_t slen = strlen(source);
+    if (slen >= 2 && source[slen - 1] == '\n') {
+        size_t bs = 0;
+        while (bs + 1 < slen && source[slen - 2 - bs] == '\\')
+            bs++;
+        if (bs % 2 == 1)
+            return 1;
+    }
+    char *expanded = alias_expand_line(source);
+    /* A trailing odd run of backslashes is a line
+     * continuation whose newline the script reader has not
+     * joined yet: the logical line is not finished, even if
+     * what precedes it parses as a complete command
+     * (`func \` then `( )` is one definition). */
+    size_t len = strlen(expanded);
+    if (len > 0 && expanded[len - 1] == '\n')
+        len--; /* continuation may come from an alias value */
+    size_t trailing = 0;
+    while (trailing < len && expanded[len - 1 - trailing] == '\\')
+        trailing++;
+    int incomplete = (trailing % 2 == 1) ||
+                     lex_line_incomplete(expanded);
+    free(expanded);
+    return incomplete;
 }
 
 char *alias_expand_line(const char *line) {

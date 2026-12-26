@@ -330,7 +330,7 @@ printf 'alias hi="echo aliased"\nhi\nalias\nunalias hi\nhi\necho rc=$?\n' \
     >"$TMP/out" 2>"$TMP/err"
 RC=$?; OUT=$(cat "$TMP/out"); ERR=$(cat "$TMP/err")
 if [ "$OUT" = "aliased
-alias hi='echo aliased'
+hi='echo aliased'
 rc=127" ]; then
     ok "alias, alias listing and unalias over stdin lines"
 else
@@ -362,7 +362,7 @@ expect_c "wait for an unknown job is 127" 0 "rc=127" \
     'wait %9; echo rc=$?'
 expect_c "fg with no jobs fails" 0 "rc=1" 'fg; echo rc=$?'
 run_crush -c 'kill -l'
-expect_out_contains "kill -l lists signal names" "SIGTERM"
+expect_out_contains "kill -l lists signal names" "15 TERM"
 expect_c "kill with an unknown signal fails" 0 "rc=1" \
     'kill -99 12345; echo rc=$?'
 run_crush -c 'echo one; echo two & wait; echo three'
@@ -428,7 +428,7 @@ else
         "rc=$RC stdout [$OUT] stderr [$ERR]"
 fi
 run_crush no_such_script_xyz.crush
-expect_rc "missing script file is an error" 1
+expect_rc "missing script file is an error" 127
 
 # ------------------------------------------------------------------ #
 echo "# command line interface"
@@ -1238,9 +1238,9 @@ expect_c "function keyword (bash extension)" 0 "func-kw" \
     'function g { echo func-kw; }; g'
 expect_c "definition redirections apply on every call" 0 "fn" \
     'f() { echo fn; } > fnredir.txt; f; f; cat fnredir.txt'
-expect_c "prefix assignments before a function stay in effect" 0 \
+expect_c "prefix assignments before a function are temporary" 0 \
     "A=inner
-A=inner" 'f() { echo "A=$A"; }; A=inner f; echo A=$A'
+A=" 'f() { echo "A=$A"; }; A=inner f; echo A=$A'
 expect_c "function overrides a builtin, command bypasses it" 0 \
     "fn-echo hi
 hi" 'echo() { printf "fn-echo %s\n" "$1"; }; echo hi; command echo hi'
@@ -1516,7 +1516,7 @@ expect_c "kill with an invalid signal kills nothing" 0 \
     "alive rc=1" 'kill -Z $$ 2>/dev/null; echo "alive rc=$?"'
 expect_c "kill -l converts names and exit statuses" 0 \
     "15
-SIGINT" 'kill -l TERM; kill -l 130'
+INT" 'kill -l TERM; kill -l 130'
 run_crush -c 'kill -l BADSIGXYZ; echo rc=$?'
 expect_out_contains "kill -l of a bad name fails" "rc=1"
 expect_c "break in a function does not break the caller loop" 0 \
@@ -1615,6 +1615,85 @@ expect_out_contains "installer-style script writes its config" \
 expect_out_contains "installer-style script cleans up via trap" \
     "cleanup done"
 rm -f "$WORK/verbose.sh" "$WORK/syntax.sh" "$WORK/installer.sh"
+
+# ------------------------------------------------------------------ #
+echo "# POSIX conformance regressions (yash round 2)"
+# ------------------------------------------------------------------ #
+OUT=$(printf 'echo "[$1][$2]"\n' | "$CRUSH_BIN" -s -- a b)
+if [ "$OUT" = "[a][b]" ]; then
+    ok "posix: -s -- args are positional parameters"
+else
+    not_ok "posix: -s -- args are positional parameters" "stdout [$OUT]"
+fi
+OUT=$(printf 'fi\necho reached\n' | "$CRUSH_BIN" -i +m 2>/dev/null)
+if [ "$OUT" = "reached" ]; then
+    ok "posix: -i on a pipe spares interactive shell after syntax error"
+else
+    not_ok "posix: -i on a pipe spares interactive shell" "stdout [$OUT]"
+fi
+expect_c "posix: readonly prefix assignment kills non-interactive shell" \
+    2 "" 'readonly a=1; a=2 echo hi; echo not'
+expect_c "posix: syntax error kills non-interactive shell" 2 "" \
+    'fi; echo not'
+expect_c "posix: set -o posix enables wordsplit, explicit pipefail wins" \
+    0 "a
+b
+pipefail-on" \
+    'set -o posix; x="a b"; printf "%s\n" $x; set -o pipefail; false | true; echo pipefail-$([ $? -ne 0 ] && echo on || echo off)'
+expect_c "posix: bare set lists variables in posix mode" 0 \
+    "posixvar='shown'" \
+    'set -o posix; posixvar=shown; set | grep "^posixvar="'
+expect_c "posix: alias print escapes single quotes" 0 \
+    "q='echo '\''hi'\'''" "alias q=\"echo 'hi'\"; alias q"
+expect_c "posix: recursive alias with trailing blank" 0 "% echo % !" \
+    "alias echo='echo % ' e='echo echo'
+e !"
+expect_c "posix: tilde uses unexported HOME and strips trailing slash" 0 \
+    "/foo/bar/x" 'HOME=/foo/bar/; echo ~/x'
+expect_c "posix: getopts unsets OPTARG for flag options" 0 "unset" \
+    'getopts a o -a; echo "${OPTARG-un}${OPTARG-set}"'
+expect_c "posix: umask symbolic multiple ops and copy" 0 "0007" \
+    'umask 077; umask u=rwx,g=u,o=; umask'
+expect_c "posix: dollar-single-quote escapes" 0 "a	b" \
+    "printf '%s\n' \$'a\\tb'"
+expect_c "posix: declaration utility assignment does not split" 0 \
+    "1 * 2" 'a="1 * 2"; export A=$a; sh -c '\''printf "%s\n" "$A"'\'''
+expect_c "posix: PATH empty hides substitutive echo but not read" 0 \
+    "rc=127
+got" 'set -o posix; PATH= echo hi 2>/dev/null; rc=$?; PATH=/usr/bin:/bin; echo rc=$rc; printf "got\n" | { IFS= read -r v; echo "$v"; }'
+expect_c "posix: function overrides command builtin" 0 \
+    "function overrides command" \
+    'command() { echo function overrides command; }; command XXX'
+expect_c "posix: line-wise alias in -c text" 0 "" \
+    'alias false=:
+false'
+expect_c "posix: trap numeric operand resets" 0 "alive" \
+    'trap "echo trapped" 2; trap 2; echo alive'
+expect_c "posix: read escaped IFS delimiter" 0 "[A A] [B]" \
+    'printf "A\\ A B\n" | { IFS=" " read a b; printf "[%s] [%s]\n" "$a" "$b"; }'
+expect_c "posix: backquote quote unescape in double quotes" 0 "1" \
+    'echo "`echo \"1\"`"'
+expect_c "posix: redirection-only expansion does not persist" 0 "unset" \
+    'unset x; <<END
+${x=foo}
+END
+echo ${x-unset}'
+run_crush -c '3</dev/null >&3; echo rc=$?'
+expect_out_contains "posix: dup of unreadable fd for output fails" "rc=1"
+expect_c "posix: wait unknown job is 127 without diagnostic" 0 "rc=127" \
+    'exit 1 & wait $! $(($! + 100000)); echo rc=$?'
+expect_c "posix: jobs are not inherited by subshells" 0 "rc=127" \
+    'exit 1 & p=$!; (wait $p); echo rc=$?'
+expect_c "posix: async stdin is null without job control" 0 "kept" \
+    'cat & wait; echo kept'
+ln -sf "$CRUSH_BIN" "$TMP/sh"
+OUT=$(HOME="$TMP/nohome" "$TMP/sh" -c 'x="a b"; printf "%s\n" $x; set -o | grep "^posix"')
+case "$OUT" in
+    "a
+b
+posix"*"on"*) ok "posix: invoked as sh enables posix mode" ;;
+    *) not_ok "posix: invoked as sh enables posix mode" "stdout [$OUT]" ;;
+esac
 
 # ------------------------------------------------------------------ #
 echo "# PTY autocomplete and interactive behaviour"

@@ -104,12 +104,13 @@ const char *token_type_name(TokType type) {
 
 static size_t scan_backquote_ex(const char *s, int *closed);
 static size_t scan_dollar_brace_ex(const char *s, int *closed);
+static size_t scan_dollar_brace_ctx(const char *s, int *closed, int in_dquote);
+static size_t scan_dollar_squote_ex(const char *s, int *closed);
 static size_t scan_dollar_paren_ex(const char *s, int *is_arith,
                                    int *closed);
 static size_t scan_dquote_ex(const char *s, int *closed);
 static size_t scan_dollar_paren_inner(const char *s, int *is_arith,
                                       int *closed);
-static size_t scan_dollar_brace_inner(const char *s, int *closed);
 static size_t scan_dquote_inner(const char *s, int *closed);
 
 /* Skip blanks and backslash-newline continuations. */
@@ -230,7 +231,7 @@ typedef struct {
  */
 static const char *scan_collect_heredocs(const char *p,
                                          ScanHeredoc **queue,
-                                         int *nqueue) {
+                                         int *nqueue, int *queue_cap) {
     for (int i = 0; i < *nqueue; i++) {
         const char *delim = (*queue)[i].delim;
         int strip = (*queue)[i].strip_tabs;
@@ -241,6 +242,7 @@ static const char *scan_collect_heredocs(const char *p,
                 free(*queue);
                 *queue = NULL;
                 *nqueue = 0;
+                *queue_cap = 0;
                 return NULL;
             }
             const char *line_end = strchr(p, '\n');
@@ -267,6 +269,7 @@ static const char *scan_collect_heredocs(const char *p,
     free(*queue);
     *queue = NULL;
     *nqueue = 0;
+    *queue_cap = 0;
     return p;
 }
 
@@ -320,7 +323,7 @@ static size_t scan_subst_body(const char *s, int *closed) {
         if (*p == '\n') {
             p++;
             if (nqueue > 0) {
-                p = scan_collect_heredocs(p, &queue, &nqueue);
+                p = scan_collect_heredocs(p, &queue, &nqueue, &queue_cap);
                 if (!p)
                     goto unterminated;
             }
@@ -459,7 +462,9 @@ static size_t scan_subst_body(const char *s, int *closed) {
         const char *word_start = p;
         while (*p && !is_blank((unsigned char)*p) && *p != '\n' &&
                !is_operator_char((unsigned char)*p)) {
-            if (*p == '\'') {
+            if (p[0] == '$' && p[1] == '\'') {
+                p += scan_dollar_squote_ex(p, NULL);
+            } else if (*p == '\'') {
                 p++;
                 while (*p && *p != '\'')
                     p++;
@@ -621,15 +626,19 @@ static int scan_arith_candidate(const char *s, size_t *len_out) {
             p += scan_backquote_ex(p, NULL);
         } else if (p[0] == '<' && p[1] == '<' && p[2] != '<') {
             /* `<<` is a shift in arithmetic but a here-doc in a
-             * substitution: `$((cat <<EOF ... ) )`. If a
-             * delimiter line for the word after << exists later,
-             * this is the substitution form; otherwise (the
-             * common `$((a << b))`) stay arithmetic. */
+             * substitution. If a delimiter line for the word
+             * after << exists later, skip the here-doc body
+             * (its parentheses do not count) and keep scanning:
+             * the closing form then decides. Adjacent `))` is
+             * arithmetic (and the content will fail to parse
+             * as arithmetic, a syntax error); `) )` is a
+             * substitution containing a subshell. */
             char *delim = NULL;
             int expand = 1;
+            int strip = p[2] == '-';
             size_t used = parse_heredoc_delim(
-                p + (p[2] == '-' ? 3 : 2), &delim, &expand);
-            int heredoc = 0;
+                p + (strip ? 3 : 2), &delim, &expand);
+            const char *after = NULL;
             if (used > 0 && delim && *delim) {
                 const char *nl = strchr(p, '\n');
                 if (nl) {
@@ -641,13 +650,14 @@ static int scan_arith_candidate(const char *s, size_t *len_out) {
                                           : strlen(line);
                         const char *cmp = line;
                         size_t clen = llen;
-                        while (clen > 0 && *cmp == '\t') {
-                            cmp++;
-                            clen--;
-                        }
+                        if (strip)
+                            while (clen > 0 && *cmp == '\t') {
+                                cmp++;
+                                clen--;
+                            }
                         if (clen == dlen &&
                             memcmp(cmp, delim, dlen) == 0) {
-                            heredoc = 1;
+                            after = eol ? eol + 1 : line + llen;
                             break;
                         }
                         if (!eol)
@@ -657,20 +667,28 @@ static int scan_arith_candidate(const char *s, size_t *len_out) {
                 }
             }
             free(delim);
-            if (heredoc)
-                return 0;
+            if (after) {
+                p = after;
+                continue;
+            }
             p += 2;
         } else if (*p == '(') {
             depth++;
             p++;
         } else if (*p == ')') {
             depth--;
-            if (depth == 1) {
-                if (p[1] == ')') {
-                    *len_out = (size_t)(p + 2 - s);
+            if (depth == 0) {
+                /* Adjacent `))` closing the candidate is
+                 * arithmetic, even when the content contains
+                 * `) && (` that could parse as a substitution:
+                 * POSIX resolves $(( by finding the matching
+                 * `))`. A spaced final `)` is a substitution
+                 * containing a subshell: $((echo) ). */
+                if (p > s && p[-1] == ')') {
+                    *len_out = (size_t)(p + 1 - s);
                     return 1;
                 }
-                return 0; /* substitution containing a subshell */
+                return 0;
             }
             p++;
         } else {
@@ -723,7 +741,8 @@ size_t lex_scan_dollar_paren(const char *s, int *is_arith) {
     return scan_dollar_paren_ex(s, is_arith, NULL);
 }
 
-static size_t scan_dollar_brace_inner(const char *s, int *closed) {
+static size_t scan_dollar_brace_inner_ctx(const char *s, int *closed,
+                                          int in_dquote) {
     if (s[0] != '$' || s[1] != '{') {
         if (closed)
             *closed = 0;
@@ -737,7 +756,7 @@ static size_t scan_dollar_brace_inner(const char *s, int *closed) {
             if (closed)
                 *closed = 1;
             return (size_t)(p + 1 - s);
-        } else if (*p == '\'') {
+        } else if (*p == '\'' && !in_dquote) {
             p++;
             while (*p && *p != '\'')
                 p++;
@@ -750,7 +769,9 @@ static size_t scan_dollar_brace_inner(const char *s, int *closed) {
         } else if (p[0] == '$' && p[1] == '(') {
             p += scan_dollar_paren_ex(p, NULL, NULL);
         } else if (p[0] == '$' && p[1] == '{') {
-            p += scan_dollar_brace_ex(p, NULL);
+            p += scan_dollar_brace_ctx(p, NULL, in_dquote);
+        } else if (p[0] == '$' && p[1] == '\'' && !in_dquote) {
+            p += scan_dollar_squote_ex(p, NULL);
         } else if (*p == '`') {
             p += scan_backquote_ex(p, NULL);
         } else {
@@ -765,6 +786,38 @@ size_t lex_scan_dollar_brace(const char *s) {
         return 0;
     int closed = 0;
     return scan_dollar_brace_ex(s, &closed);
+}
+
+size_t lex_scan_dollar_brace_dquote(const char *s) {
+    if (!s)
+        return 0;
+    return scan_dollar_brace_ctx(s, NULL, 1);
+}
+
+static size_t scan_dollar_squote_ex(const char *s, int *closed) {
+    if (s[0] != '$' || s[1] != '\'') {
+        if (closed) *closed = 0;
+        return 0;
+    }
+    const char *p = s + 2;
+    if (closed) *closed = 0;
+    while (*p) {
+        if (*p == '\\' && p[1]) {
+            p += 2;
+        } else if (*p == '\'') {
+            if (closed) *closed = 1;
+            return (size_t)(p + 1 - s);
+        } else {
+            p++;
+        }
+    }
+    return strlen(s);
+}
+
+size_t lex_scan_dollar_squote(const char *s) {
+    if (!s)
+        return 0;
+    return scan_dollar_squote_ex(s, NULL);
 }
 
 static size_t scan_backquote_ex(const char *s, int *closed) {
@@ -815,7 +868,7 @@ static size_t scan_dquote_inner(const char *s, int *closed) {
         } else if (p[0] == '$' && p[1] == '(') {
             p += scan_dollar_paren_ex(p, NULL, NULL);
         } else if (p[0] == '$' && p[1] == '{') {
-            p += scan_dollar_brace_ex(p, NULL);
+            p += scan_dollar_brace_ctx(p, NULL, 1);
         } else if (*p == '`') {
             p += scan_backquote_ex(p, NULL);
         } else {
@@ -831,7 +884,11 @@ int lex_word_complete(const char *s) {
     const char *p = s;
     while (*p) {
         int closed = 1;
-        if (*p == '\'') {
+        if (p[0] == '$' && p[1] == '\'') {
+            p += scan_dollar_squote_ex(p, &closed);
+            if (!closed)
+                return 0;
+        } else if (*p == '\'') {
             p++;
             while (*p && *p != '\'')
                 p++;
@@ -888,16 +945,21 @@ static size_t scan_dollar_paren_ex(const char *s, int *is_arith,
     return len;
 }
 
-static size_t scan_dollar_brace_ex(const char *s, int *closed) {
+static size_t scan_dollar_brace_ctx(const char *s, int *closed,
+                                    int in_dquote) {
     if (++g_scan_depth > CRUSH_MAX_SCAN_DEPTH) {
         g_scan_depth--;
         if (closed)
             *closed = 0;
         return strlen(s);
     }
-    size_t len = scan_dollar_brace_inner(s, closed);
+    size_t len = scan_dollar_brace_inner_ctx(s, closed, in_dquote);
     g_scan_depth--;
     return len;
+}
+
+static size_t scan_dollar_brace_ex(const char *s, int *closed) {
+    return scan_dollar_brace_ctx(s, closed, 0);
 }
 
 static size_t scan_dquote_ex(const char *s, int *closed) {
@@ -985,7 +1047,9 @@ static Token *lex_push(Lexer *lx, TokType type, size_t start, size_t end) {
 static const char *scan_word_end(const char *p) {
     while (*p && !is_blank((unsigned char)*p) && *p != '\n' &&
            !is_operator_char((unsigned char)*p)) {
-        if (*p == '\'') {
+        if (p[0] == '$' && p[1] == '\'') {
+            p += scan_dollar_squote_ex(p, NULL);
+        } else if (*p == '\'') {
             p++;
             while (*p && *p != '\'')
                 p++;
@@ -1232,6 +1296,7 @@ static int lex_redirection(Lexer *lx) {
                 Token *tok = lex_push(lx, T_REDIR_DUP, start,
                                       (size_t)(q - src));
                 tok->fd = fd;
+                tok->input = input;
                 tok->from_fd = (int)v;
                 lex_advance(lx, (size_t)(q - src));
                 return 1;
@@ -1275,6 +1340,7 @@ static int lex_redirection(Lexer *lx) {
                     lx, target_fd < 0 ? T_REDIR_CLOSE : T_REDIR_DUP,
                     start, (size_t)(word_end - src));
                 tok->fd = fd;
+                tok->input = input;
                 tok->from_fd = target_fd < 0 ? 0 : target_fd;
                 lex_advance(lx, (size_t)(word_end - src));
                 return 1;

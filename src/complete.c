@@ -815,7 +815,9 @@ static void complete_command(const char *word, CandVec *out)
 {
     size_t plen = strlen(word);
     for (int i = 0; builtin_names[i]; i++)
-        if (strncmp(builtin_names[i], word, plen) == 0)
+        if (!(shell_option_get(OPT_POSIX) &&
+              is_crush_only_builtin(builtin_names[i])) &&
+            strncmp(builtin_names[i], word, plen) == 0)
             cand_push_dup(out, builtin_names[i], COMPLETION_BUILTIN,
                           builtin_description(builtin_names[i]));
     /* POSIX reserved words and the planned POSIX builtins. The

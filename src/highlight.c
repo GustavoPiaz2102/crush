@@ -217,7 +217,10 @@ static HighlightClass classify_command(const char *w, int flags)
         return HIGHLIGHT_COMMAND;
     if (alias_get(w))
         return HIGHLIGHT_ALIAS;
-    if (is_builtin(w) || is_planned_builtin(w))
+    if ((is_builtin(w) &&
+         !(shell_option_get(OPT_POSIX) &&
+           is_crush_only_builtin(w))) ||
+        is_planned_builtin(w))
         return HIGHLIGHT_BUILTIN;
     if (!(flags & HIGHLIGHT_CHECK_COMMANDS))
         return HIGHLIGHT_COMMAND;

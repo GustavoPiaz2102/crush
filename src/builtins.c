@@ -15,6 +15,16 @@ extern char **environ;
 
 /* Defined in exec.c / jobs.c; core-internal helpers. */
 extern int crush_source_depth;
+extern int crush_no_special_fatal;
+
+/* Error in a special builtin exits a non-interactive shell. */
+static void special_builtin_error(void) {
+    if (!g_interactive && !crush_no_special_fatal &&
+        !g_should_exit) {
+        g_should_exit = 1;
+        g_exit_code = 1;
+    }
+}
 void jobs_print_long(FILE *out);
 int jobs_disown(int id);
 const char *crush_abbr_get(const char *name);
@@ -106,7 +116,7 @@ int is_special_builtin(const char *name) {
     static const char *const special[] = {
         ":", ".", "source", "break", "continue", "eval", "exec",
         "exit", "export", "readonly", "return", "set", "shift",
-        "trap", "unset", NULL
+        "trap", "unset", "times", NULL
     };
     for (int i = 0; special[i]; i++)
         if (strcmp(name, special[i]) == 0) return 1;
@@ -116,6 +126,29 @@ int is_special_builtin(const char *name) {
 int is_builtin(const char *name) {
     for (int i = 0; builtin_names[i]; i++)
         if (strcmp(name, builtin_names[i]) == 0) return 1;
+    return 0;
+}
+
+int is_intrinsic_builtin(const char *name) {
+    static const char *const intrinsic[] = {
+        "alias", "bg", "cd", "command", "fc", "fg", "getopts",
+        "hash", "jobs", "kill", "read", "type", "ulimit",
+        "umask", "unalias", "wait", NULL
+    };
+    if (is_special_builtin(name)) return 1;
+    for (int i = 0; intrinsic[i]; i++)
+        if (strcmp(name, intrinsic[i]) == 0) return 1;
+    return 0;
+}
+
+int is_crush_only_builtin(const char *name) {
+    static const char *const crush_only[] = {
+        "history", "reap", "help", "crush", "trace", "z",
+        "prevd", "nextd", "dirh", "disown", "abbr", "local",
+        "source", NULL
+    };
+    for (int i = 0; crush_only[i]; i++)
+        if (strcmp(name, crush_only[i]) == 0) return 1;
     return 0;
 }
 
@@ -129,65 +162,90 @@ static int valid_name(const char *s, size_t len) {
 
 /* Navigation helpers, defined in the navigation section below. */
 int crush_change_dir(const char *verb, const char *dir, int print_dir);
+static int crush_change_dir_ex(const char *verb, const char *dir,
+                               int print_dir, int physical, int dash_e);
 static int bi_z(char **argv, int argc);
 static int parse_long_arg(const char *s, long *out);
 static int bi_prevd_nextd(int delta);
 static int bi_dirh(void);
 
 static int bi_cd(char **argv, int argc) {
+    int physical = 0; /* default -L */
+    int dash_e = 0;
     int i = 1;
-    while (i < argc && (strcmp(argv[i], "-L") == 0 ||
-                        strcmp(argv[i], "-P") == 0 ||
-                        strcmp(argv[i], "--") == 0))
-        i++;
+    for (; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--") == 0) { i++; break; }
+        if (a[0] != '-' || a[1] == '\0') break;
+        int ok = 1;
+        for (const char *p = a + 1; *p; p++) {
+            if (*p == 'L') physical = 0;
+            else if (*p == 'P') physical = 1;
+            else if (*p == 'e') dash_e = 1;
+            else ok = 0;
+        }
+        if (!ok) {
+            fprintf(stderr, "crush: cd: %s: invalid option\n", a);
+            return 1;
+        }
+    }
     if (argc - i > 1) {
         fprintf(stderr, "crush: cd: too many arguments\n");
         return 1;
     }
-    const char *dir = i < argc ? argv[i] : var_get("HOME");
+    int have_operand = i < argc;
+    const char *dir = have_operand ? argv[i] : var_get("HOME");
     if (!dir || !*dir) {
-        fprintf(stderr, "crush: cd: HOME not set\n");
-        return 1;
+        fprintf(stderr, "crush: cd: %s not set\n",
+                have_operand ? "directory" : "HOME");
+        return dash_e ? 2 : 1;
     }
-    int print_dir = 0;
-    if (strcmp(dir, "-") == 0) {
+    if (have_operand && strcmp(dir, "-") == 0) {
         dir = var_get("OLDPWD");
-        if (!dir) {
+        if (!dir || !*dir) {
             fprintf(stderr, "crush: cd: OLDPWD not set\n");
-            return 1;
+            return dash_e ? 2 : 1;
         }
-        print_dir = 1;
-        return crush_change_dir("cd", dir, print_dir);
+        return crush_change_dir_ex("cd", dir, 1, physical, dash_e);
     }
-    /* CDPATH: a relative name that is not ./ or ../ is searched
-     * in each CDPATH directory when it does not resolve here. */
-    if (dir[0] != '/' && strncmp(dir, "./", 2) != 0 &&
-        strncmp(dir, "../", 3) != 0 && strcmp(dir, ".") != 0 &&
-        strcmp(dir, "..") != 0) {
-        struct stat st;
-        if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            const char *cdpath = var_get("CDPATH");
-            if (cdpath && *cdpath) {
-                char *copy = xstrdup(cdpath);
-                int rc = -1;
-                for (char *d = copy; d && rc < 0;) {
-                    char *colon = strchr(d, ':');
-                    if (colon) *colon = '\0';
-                    char *candidate =
-                        path_join(*d ? d : ".", dir);
-                    struct stat cst;
-                    if (stat(candidate, &cst) == 0 &&
-                        S_ISDIR(cst.st_mode))
-                        rc = crush_change_dir("cd", candidate, 1);
-                    free(candidate);
-                    d = colon ? colon + 1 : NULL;
+    /* CDPATH: for a relative operand not starting with ./ or ../,
+     * try each entry in order (empty means the current directory,
+     * "." likewise but prints), then the operand itself. */
+    if (have_operand && dir[0] != '/' &&
+        strncmp(dir, "./", 2) != 0 && strncmp(dir, "../", 3) != 0 &&
+        strcmp(dir, ".") != 0 && strcmp(dir, "..") != 0) {
+        const char *cdpath = var_get("CDPATH");
+        if (cdpath) {
+            char *copy = xstrdup(cdpath);
+            int rc = -1;
+            for (char *d = copy; d && rc < 0;) {
+                char *colon = strchr(d, ':');
+                if (colon) *colon = '\0';
+                char *candidate;
+                if (!*d) {
+                    candidate = xstrdup(dir);
+                } else {
+                    size_t dl = strlen(d);
+                    StrBuf sb = {0};
+                    sb_puts(&sb, d);
+                    if (d[dl - 1] != '/') sb_putc(&sb, '/');
+                    sb_puts(&sb, dir);
+                    candidate = sb_steal(&sb);
                 }
-                free(copy);
-                if (rc >= 0) return rc;
+                struct stat cst;
+                if (stat(candidate, &cst) == 0 &&
+                    S_ISDIR(cst.st_mode))
+                    rc = crush_change_dir_ex("cd", candidate,
+                                             *d != '\0', physical,
+                                             dash_e);
+                free(candidate);
+                d = colon ? colon + 1 : NULL;
             }
+            free(copy);
+            if (rc >= 0) return rc;
         }
     }
-    return crush_change_dir("cd", dir, print_dir);
+    return crush_change_dir_ex("cd", dir, 0, physical, dash_e);
 }
 
 static int bi_echo(char **argv, int argc) {
@@ -310,6 +368,7 @@ static int bi_export(char **argv, int argc) {
             fprintf(stderr, "crush: export: %s: readonly variable\n",
                     name);
             rc = 1;
+            special_builtin_error();
         }
         free(name);
     }
@@ -345,6 +404,7 @@ static int bi_readonly(char **argv, int argc) {
             fprintf(stderr,
                     "crush: readonly: %s: readonly variable\n", name);
             rc = 1;
+            special_builtin_error();
         }
         free(name);
     }
@@ -411,6 +471,7 @@ static int bi_unset(char **argv, int argc) {
                         "crush: unset: %s: readonly variable\n",
                         argv[i]);
                 rc = 1;
+                special_builtin_error();
             }
         } else {
             function_unset(argv[i]);
@@ -426,20 +487,14 @@ static int bi_unset(char **argv, int argc) {
 /* Resolve fg/bg's optional job argument: %n, %%, %+, bare n, or
  * the current job. Caller must have reaped. */
 static Job *default_job(void) {
-    Job *cur = jobs_current();
-    /* fg with only a finished job left returns its status. */
+    Job *cur = jobs_default();
     if (!cur && g_njobs > 0) cur = &g_jobs[g_njobs - 1];
     return cur;
 }
 
-static Job *resolve_job(char **argv, int argc) {
-    if (argc <= 1) return default_job();
-    const char *a = argv[1];
-    if (a[0] == '%') {
-        if (a[1] == '\0' || strcmp(a, "%%") == 0 || strcmp(a, "%+") == 0)
-            return default_job();
-        a++;
-    }
+static Job *resolve_job_arg(const char *a) {
+    if (a[0] == '%')
+        return jobs_find_spec(a);
     char *end = NULL;
     long id = strtol(a, &end, 10);
     if (end == a || *end != '\0' || id <= 0 || id > 1000000)
@@ -447,7 +502,17 @@ static Job *resolve_job(char **argv, int argc) {
     return jobs_find((int)id);
 }
 
+static Job *resolve_job(char **argv, int argc) {
+    if (argc <= 1) return default_job();
+    return resolve_job_arg(argv[1]);
+}
+
 static int bi_fg(char **argv, int argc) {
+    if (shell_option_get(OPT_POSIX) &&
+        !shell_option_get(OPT_MONITOR)) {
+        fprintf(stderr, "crush: fg: job control is disabled\n");
+        return 1;
+    }
     jobs_reap(0);
     Job *j = resolve_job(argv, argc);
     if (!j) {
@@ -458,27 +523,48 @@ static int bi_fg(char **argv, int argc) {
         printf("%s\n", j->cmdline);
         fflush(stdout);
     }
-    int rc = jobs_wait(j);      /* SIGCONT + terminal + WUNTRACED wait */
+    int rc = jobs_wait(j);
     jobs_remove_done();
     return rc;
 }
 
 static int bi_bg(char **argv, int argc) {
+    if (shell_option_get(OPT_POSIX) &&
+        !shell_option_get(OPT_MONITOR)) {
+        fprintf(stderr, "crush: bg: job control is disabled\n");
+        return 1;
+    }
     jobs_reap(0);
-    Job *j = resolve_job(argv, argc);
-    if (!j || j->done) {
-        fprintf(stderr, "crush: bg: no such job\n");
-        return 1;
+    int rc = 0;
+    int n = argc > 1 ? argc - 1 : 1;
+    for (int i = 0; i < n; i++) {
+        Job *j = argc > 1 ? resolve_job_arg(argv[1 + i])
+                           : default_job();
+        if (!j || j->done) {
+            fprintf(stderr, "crush: bg: no such job\n");
+            rc = 1;
+            continue;
+        }
+        int id = j->id;
+        pid_t pid = j->pid;
+        char *cmdline = xstrdup(j->cmdline);
+        if (jobs_is_stopped(j)) {
+            jobs_bg(j);
+        } else if (!shell_option_get(OPT_POSIX)) {
+            fprintf(stderr,
+                    "crush: bg: job %d already in background\n",
+                    id);
+            free(cmdline);
+            rc = 1;
+            continue;
+        }
+        /* POSIX: already running is ignored, success. */
+        printf("[%d] %s &\n", id, cmdline);
+        fflush(stdout);
+        free(cmdline);
+        g_last_bg_pid = pid;
     }
-    if (!jobs_is_stopped(j)) {
-        fprintf(stderr, "crush: bg: job %d already in background\n",
-                j->id);
-        return 1;
-    }
-    jobs_bg(j);
-    printf("[%d] %d %s &\n", j->id, (int)j->pid, j->cmdline);
-    fflush(stdout);
-    return 0;
+    return rc;
 }
 
 static int bi_kill(char **argv, int argc) {
@@ -486,7 +572,7 @@ static int bi_kill(char **argv, int argc) {
     if (argc > 1 && strcmp(argv[1], "-l") == 0) {
         if (argc == 2) {
             for (int s = 1; s < 32; s++)
-                printf("%d %s\n", s, crush_signal_name(s));
+                printf("%d %s\n", s, crush_signal_name_bare(s));
             return 0;
         }
         int rc = 0;
@@ -496,7 +582,7 @@ static int bi_kill(char **argv, int argc) {
                 /* An exit status 128+n names signal n. */
                 if (v > 128) v -= 128;
                 if (v >= 0 && v < 65)
-                    printf("%s\n", crush_signal_name((int)v));
+                    printf("%s\n", crush_signal_name_bare((int)v));
                 else {
                     fprintf(stderr, "crush: kill: %s: invalid "
                                     "signal number\n", argv[i]);
@@ -549,17 +635,7 @@ static int bi_kill(char **argv, int argc) {
     int rc = 0;
     for (int i = start; i < argc; i++) {
         if (argv[i][0] == '%') {
-            Job *j = NULL;
-            if (argv[i][1] == '\0' || strcmp(argv[i], "%%") == 0 ||
-                strcmp(argv[i], "%+") == 0)
-                j = jobs_current();
-            else {
-                char *end = NULL;
-                long id = strtol(argv[i] + 1, &end, 10);
-                if (end != argv[i] + 1 && *end == '\0' && id > 0 &&
-                    id <= 1000000)
-                    j = jobs_find((int)id);
-            }
+            Job *j = jobs_find_spec(argv[i]);
             if (!j) {
                 fprintf(stderr, "crush: kill: %s: no such job\n", argv[i]);
                 rc = 1;
@@ -597,8 +673,6 @@ static int bi_wait(char **argv, int argc) {
         for (int i = 1; i < argc; i++) {
             int st = jobs_wait_spec(argv[i]);
             if (st < 0) {
-                fprintf(stderr, "crush: wait: %s: no such job\n",
-                        argv[i]);
                 rc = 127;
             } else {
                 rc = st;
@@ -620,11 +694,22 @@ static int bi_wait(char **argv, int argc) {
 
 /* Find `name` on $PATH; mode is X_OK (type) or R_OK (source).
  * Returns a malloc'd path or NULL. Names with '/' are not searched. */
-static char *search_path(const char *name, int mode) {
+const char *crush_default_path(void) {
+    static char buf[1024];
+    if (!buf[0]) {
+        size_t n = confstr(_CS_PATH, buf, sizeof(buf));
+        if (n == 0 || n > sizeof(buf))
+            snprintf(buf, sizeof(buf), "/bin:/usr/bin");
+    }
+    return buf;
+}
+
+static char *search_path_ex(const char *name, int mode,
+                            const char *path_override) {
     if (strchr(name, '/')) return NULL;
-    const char *path = var_get("PATH");
-    if (!path) path = getenv("PATH");
-    if (!path) return NULL;
+    const char *path = path_override;
+    if (!path) path = var_get("PATH");
+    if (!path) path = crush_default_path();
     char *copy = xstrdup(path);
     char *result = NULL;
     /* Manual split: an empty PATH element means ".", and strtok()
@@ -641,12 +726,22 @@ static char *search_path(const char *name, int mode) {
     return result;
 }
 
+static char *search_path(const char *name, int mode) {
+    return search_path_ex(name, mode, NULL);
+}
+
+char *crush_search_path(const char *name, const char *path) {
+    return search_path_ex(name, X_OK, path);
+}
+
 static int bi_source(char **argv, int argc) {
-    if (argc < 2) {
+    int i = 1;
+    if (i < argc && strcmp(argv[i], "--") == 0) i++;
+    if (i >= argc) {
         fprintf(stderr, "usage: source file [args...]\n");
         return 1;
     }
-    const char *path = argv[1];
+    const char *path = argv[i];
     char *found = NULL;
     if (access(path, R_OK) != 0) {
         found = search_path(path, R_OK);
@@ -656,11 +751,12 @@ static int bi_source(char **argv, int argc) {
     if (stat(path, &st) != 0 || S_ISDIR(st.st_mode) ||
         access(path, R_OK) != 0) {
         fprintf(stderr, "crush: %s: cannot open %s\n", argv[0],
-                argv[1]);
+                argv[i]);
         free(found);
         /* A special builtin that cannot open its file exits a
          * non-interactive shell, as in dash. */
-        if (!g_interactive && !g_should_exit) {
+        if (!g_interactive && !crush_no_special_fatal &&
+            !g_should_exit) {
             g_should_exit = 1;
             g_exit_code = 2;
         }
@@ -669,8 +765,8 @@ static int bi_source(char **argv, int argc) {
     /* With arguments they become the file's positional
      * parameters; without, the file sees the caller's. */
     int pushed = 0;
-    if (argc > 2) {
-        pos_push(argv[1], argv + 2, argc - 2);
+    if (argc > i + 1) {
+        pos_push(argv[i], argv + i + 1, argc - i - 1);
         pushed = 1;
     }
     int rc = run_script_file_ex(path, 1);
@@ -679,14 +775,49 @@ static int bi_source(char **argv, int argc) {
     return rc;
 }
 
+/* POSIX alias listing: name='value' with embedded single
+ * quotes escaped as '\'', so the output can be re-read. */
+static void print_alias(const char *name, const char *value) {
+    printf("%s='", name);
+    for (const char *p = value; *p; p++) {
+        if (*p == '\'')
+            printf("'\\''");
+        else
+            putchar(*p);
+    }
+    printf("'\n");
+}
+
 static int bi_alias(char **argv, int argc) {
-    if (argc == 1 || (argc == 2 && strcmp(argv[1], "-p") == 0)) {
-        for (Alias *a = g_aliases; a; a = a->next)
-            printf("alias %s='%s'\n", a->name, a->value);
+    int i = 1;
+    if (i < argc && strcmp(argv[i], "-p") == 0)
+        i++;
+    if (i < argc && strcmp(argv[i], "--") == 0)
+        i++;
+    if (i >= argc) {
+        /* Sorted by name, so listing round-trips through
+         * `eval alias $(alias)` unchanged. */
+        int n = 0;
+        for (Alias *a = g_aliases; a; a = a->next) n++;
+        Alias **all = xmalloc(sizeof(Alias *) * (size_t)(n ? n : 1));
+        n = 0;
+        for (Alias *a = g_aliases; a; a = a->next) all[n++] = a;
+        for (int a = 1; a < n; a++) {
+            Alias *tmp = all[a];
+            int b = a - 1;
+            while (b >= 0 && strcmp(all[b]->name, tmp->name) > 0) {
+                all[b + 1] = all[b];
+                b--;
+            }
+            all[b + 1] = tmp;
+        }
+        for (int a = 0; a < n; a++)
+            print_alias(all[a]->name, all[a]->value);
+        free(all);
         return 0;
     }
     int rc = 0;
-    for (int i = 1; i < argc; i++) {
+    for (; i < argc; i++) {
         char *eq = strchr(argv[i], '=');
         if (eq && eq != argv[i]) {
             char *name = xstrndup(argv[i], (size_t)(eq - argv[i]));
@@ -694,7 +825,7 @@ static int bi_alias(char **argv, int argc) {
             free(name);
         } else {
             const char *v = alias_get(argv[i]);
-            if (v) printf("alias %s='%s'\n", argv[i], v);
+            if (v) print_alias(argv[i], v);
             else {
                 fprintf(stderr, "crush: alias: %s: not found\n", argv[i]);
                 rc = 1;
@@ -714,7 +845,10 @@ static int bi_unalias(char **argv, int argc) {
         return 0;
     }
     int rc = 0;
-    for (int i = 1; i < argc; i++) {
+    int start = 1;
+    if (start < argc && strcmp(argv[start], "--") == 0)
+        start++;
+    for (int i = start; i < argc; i++) {
         if (!alias_unset(argv[i])) {
             fprintf(stderr, "crush: unalias: %s: not found\n", argv[i]);
             rc = 1;
@@ -747,15 +881,33 @@ static int is_shell_keyword(const char *name) {
     return 0;
 }
 
-static int describe_command(const char *name, int skip_function,
-                            int type_only) {
+/* Absolute form of an executable path with a slash, for
+ * `command -v ./foo`. Caller frees. */
+static char *absolute_path(const char *name) {
+    char *rp = realpath(name, NULL);
+    if (rp) return rp;
+    if (name[0] == '/') return xstrdup(name);
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) return xstrdup(name);
+    StrBuf sb = {0};
+    sb_puts(&sb, cwd);
+    sb_putc(&sb, '/');
+    sb_puts(&sb, name);
+    return sb_steal(&sb);
+}
+
+static int describe_command_ex(const char *name, int skip_function,
+                               int type_only, int command_mode,
+                               int default_path) {
     if (is_shell_keyword(name)) {
         if (type_only) printf("keyword\n");
         else printf("%s is a shell keyword\n", name);
         return 0;
     }
     const char *alias = alias_get(name);
-    const char *abbr = crush_abbr_get(name);
+    const char *abbr = shell_option_get(OPT_POSIX)
+                           ? NULL
+                           : crush_abbr_get(name);
     if (alias) {
         if (type_only) printf("alias\n");
         else printf("%s is aliased to '%s'\n", name, alias);
@@ -766,7 +918,8 @@ static int describe_command(const char *name, int skip_function,
         else printf("%s is an abbreviation for '%s'\n", name, abbr);
         return 0;
     }
-    if (is_special_builtin(name)) {
+    if (is_special_builtin(name) ||
+        (command_mode && is_intrinsic_builtin(name))) {
         if (type_only) printf("builtin\n");
         else printf("%s is a shell builtin\n", name);
         return 0;
@@ -781,20 +934,47 @@ static int describe_command(const char *name, int skip_function,
         }
         return 0;
     }
-    if (is_builtin(name) &&
+    /* In command mode (and POSIX mode generally) substitutive
+     * and crush-only builtins resolve through PATH: the
+     * description names the external path. */
+    int via_path = command_mode || shell_option_get(OPT_POSIX);
+    if (is_builtin(name) && !is_crush_only_builtin(name) &&
         !(strcmp(name, "ls") == 0 && !g_cfg.builtin_ls)) {
-        if (type_only) printf("builtin\n");
-        else printf("%s is a shell builtin\n", name);
+        if (type_only) {
+            printf("builtin\n");
+        } else if (via_path && !is_intrinsic_builtin(name)) {
+            /* Substitutive builtin: name both the builtin and
+             * the PATH entry command -v reports. */
+            char *found = search_path_ex(
+                name, X_OK,
+                default_path ? crush_default_path() : NULL);
+            if (found) {
+                printf("%s is a shell builtin (%s)\n", name,
+                       found);
+                free(found);
+            } else {
+                printf("%s is a shell builtin\n", name);
+            }
+        } else {
+            printf("%s is a shell builtin\n", name);
+        }
         return 0;
     }
     if (strchr(name, '/')) {
         if (access(name, X_OK) == 0) {
-            if (type_only) printf("file\n");
-            else printf("%s is %s\n", name, name);
+            if (type_only) {
+                printf("file\n");
+            } else {
+                char *abs = absolute_path(name);
+                printf("%s is %s\n", name, abs);
+                free(abs);
+            }
             return 0;
         }
     } else {
-        char *found = search_path(name, X_OK);
+        char *found = search_path_ex(
+            name, X_OK,
+            default_path ? crush_default_path() : NULL);
         if (found) {
             if (type_only) printf("file\n");
             else printf("%s is %s\n", name, found);
@@ -802,9 +982,14 @@ static int describe_command(const char *name, int skip_function,
             return 0;
         }
     }
-    if (!type_only)
+    if (!type_only && !command_mode)
         fprintf(stderr, "crush: type: %s: not found\n", name);
     return 1;
+}
+
+static int describe_command(const char *name, int skip_function,
+                            int type_only) {
+    return describe_command_ex(name, skip_function, type_only, 0, 0);
 }
 
 static int bi_type(char **argv, int argc) {
@@ -1068,25 +1253,112 @@ static void dir_history_push(const char *cwd) {
 /* The one directory-change path: chdir, PWD/OLDPWD, frecency and
  * session history stay consistent for cd/z/autocd alike. Also used
  * by exec.c for autocd. Returns the builtin status. */
-int crush_change_dir(const char *verb, const char *dir, int print_dir) {
+/* Textually canonicalize @p dir against logical @p base:
+ * "." and empty components vanish, ".." pops one component.
+ * Symlinks are not resolved (that is -L). Caller frees. */
+static char *logical_canonical(const char *base, const char *dir) {
+    StrBuf full = {0};
+    if (dir[0] == '/') {
+        sb_puts(&full, dir);
+    } else {
+        sb_puts(&full, base);
+        if (full.len == 0 || full.buf[full.len - 1] != '/')
+            sb_putc(&full, '/');
+        sb_puts(&full, dir);
+    }
+    char *path = sb_steal(&full);
+    int double_slash = path[0] == '/' && path[1] == '/' &&
+                       path[2] != '/';
+    StrVec comps = {0};
+    for (char *p = path; *p;) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        char *start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 1 && start[0] == '.') continue;
+        if (len == 2 && start[0] == '.' && start[1] == '.') {
+            if (comps.len > 0) free(comps.items[--comps.len]);
+            continue;
+        }
+        sv_push(&comps, xstrndup(start, len));
+    }
+    free(path);
+    StrBuf out = {0};
+    if (double_slash) sb_putc(&out, '/');
+    if (comps.len == 0) sb_putc(&out, '/');
+    for (int i = 0; i < comps.len; i++) {
+        sb_putc(&out, '/');
+        sb_puts(&out, comps.items[i]);
+        free(comps.items[i]);
+    }
+    free(comps.items);
+    return sb_steal(&out);
+}
+
+static int crush_change_dir_ex(const char *verb, const char *dir,
+                               int print_dir, int physical,
+                               int dash_e) {
+    if (var_is_readonly("PWD") || var_is_readonly("OLDPWD")) {
+        fprintf(stderr, "crush: %s: PWD/OLDPWD is readonly\n", verb);
+        return 1;
+    }
     char before[PATH_MAX];
     int have_before = getcwd(before, sizeof(before)) != NULL;
+    /* Old logical directory: $PWD when it names "." */
+    char *old_logical = NULL;
+    const char *pwd = var_get("PWD");
+    struct stat a, b;
+    if (pwd && *pwd == '/' && stat(pwd, &a) == 0 &&
+        stat(".", &b) == 0 && a.st_dev == b.st_dev &&
+        a.st_ino == b.st_ino)
+        old_logical = xstrdup(pwd);
+    else if (have_before)
+        old_logical = xstrdup(before);
+    char *logical = NULL;
+    if (!physical && old_logical)
+        logical = logical_canonical(old_logical, dir);
     if (chdir(dir) != 0) {
         fprintf(stderr, "crush: %s: %s: %s\n", verb, dir,
                 strerror(errno));
-        return 1;
+        free(old_logical);
+        free(logical);
+        return dash_e ? 2 : 1;
     }
-    if (have_before) var_export("OLDPWD", before);
     char cwd[PATH_MAX];
-    if (getcwd(cwd, sizeof(cwd))) {
-        var_export("PWD", cwd);
-        if (print_dir) printf("%s\n", cwd);
-        dirs_record(cwd);
-        dir_history_push(cwd);
-    } else if (print_dir) {
-        printf("%s\n", dir);
+    int have_cwd = getcwd(cwd, sizeof(cwd)) != NULL;
+    const char *new_pwd = NULL;
+    if (physical) {
+        if (have_cwd) new_pwd = cwd;
+    } else if (logical) {
+        /* -L: the canonicalized pathname is PWD even when a
+         * symlink component makes it name another directory
+         * than the physical cwd (cd -L link/../dev). */
+        new_pwd = logical;
+    } else if (have_cwd) {
+        new_pwd = cwd;
     }
-    return 0;
+    const char *old_pwd = physical
+                              ? (have_before ? before : NULL)
+                              : old_logical;
+    if (old_pwd) var_export("OLDPWD", old_pwd);
+    int rc = 0;
+    if (new_pwd) {
+        var_export("PWD", new_pwd);
+        if (print_dir) printf("%s\n", new_pwd);
+        dirs_record(new_pwd);
+        dir_history_push(new_pwd);
+    } else {
+        if (print_dir) printf("%s\n", dir);
+        if (dash_e) rc = 1; /* changed, but PWD undetermined */
+    }
+    free(old_logical);
+    free(logical);
+    return rc;
+}
+
+int crush_change_dir(const char *verb, const char *dir, int print_dir) {
+    return crush_change_dir_ex(verb, dir, print_dir, 0, 0);
 }
 
 static int contains_ci(const char *haystack, const char *needle) {
@@ -1665,6 +1937,12 @@ static int parse_long_arg(const char *s, long *out) {
 /* set: historical crush forms plus the POSIX dialect. */
 static int bi_set(char **argv, int argc) {
     if (argc == 1) {
+        if (shell_option_get(OPT_POSIX)) {
+            var_print(stdout, VAR_PRINT_ALL);
+            for (ShellFunction *fn = g_functions; fn; fn = fn->next)
+                function_print(fn, stdout);
+            return 0;
+        }
         printf("trace %s\n", g_trace ? "on" : "off");
         printf("pipefail %s\n", g_pipefail ? "on" : "off");
         return 0;
@@ -1732,7 +2010,7 @@ static int bi_set(char **argv, int argc) {
                             OPT_HASHALL, OPT_MONITOR,
                             OPT_NOEXEC, OPT_VERBOSE,
                             OPT_WORD_SPLIT, OPT_PIPEFAIL,
-                            OPT_TRACE
+                            OPT_TRACE, OPT_IGNOREEOF, OPT_POSIX
                         };
                         for (size_t k = 0;
                              k < sizeof(all) / sizeof(all[0]); k++) {
@@ -1786,14 +2064,16 @@ static int bi_set(char **argv, int argc) {
 }
 
 static int bi_shift(char **argv, int argc) {
-    if (argc > 2) {
+    int i = 1;
+    if (i < argc && strcmp(argv[i], "--") == 0) i++;
+    if (argc - i > 1) {
         fprintf(stderr, "usage: shift [n]\n");
         return 1;
     }
     long n = 1;
-    if (argc == 2 && parse_long_arg(argv[1], &n) < 0) {
+    if (i < argc && parse_long_arg(argv[i], &n) < 0) {
         fprintf(stderr, "crush: shift: '%s': numeric argument "
-                        "required\n", argv[1]);
+                        "required\n", argv[i]);
         return 1;
     }
     if (n < 0 || pos_shift((int)n) < 0) {
@@ -1806,14 +2086,16 @@ static int bi_shift(char **argv, int argc) {
 
 static int bi_break_continue(char **argv, int argc, int is_break) {
     const char *verb = is_break ? "break" : "continue";
-    if (argc > 2) {
+    int i = 1;
+    if (i < argc && strcmp(argv[i], "--") == 0) i++;
+    if (argc - i > 1) {
         fprintf(stderr, "usage: %s [n]\n", verb);
         return 1;
     }
     long n = 1;
-    if (argc == 2 && parse_long_arg(argv[1], &n) < 0) {
+    if (i < argc && parse_long_arg(argv[i], &n) < 0) {
         fprintf(stderr, "crush: %s: '%s': numeric argument "
-                        "required\n", verb, argv[1]);
+                        "required\n", verb, argv[i]);
         return 1;
     }
     if (g_loop_depth == 0) {
@@ -1825,13 +2107,14 @@ static int bi_break_continue(char **argv, int argc, int is_break) {
                         "range\n", verb, n);
         return 1;
     }
-    flow_set(is_break ? FLOW_BREAK : FLOW_CONTINUE, (int)n,
-             g_last_status);
-    return g_last_status;
+    flow_set(is_break ? FLOW_BREAK : FLOW_CONTINUE, (int)n, 0);
+    return 0;
 }
 
 static int bi_return(char **argv, int argc) {
-    if (argc > 2) {
+    int i = 1;
+    if (i < argc && strcmp(argv[i], "--") == 0) i++;
+    if (argc - i > 1) {
         fprintf(stderr, "usage: return [n]\n");
         return 1;
     }
@@ -1841,9 +2124,14 @@ static int bi_return(char **argv, int argc) {
         return 1;
     }
     long n = g_last_status;
-    if (argc == 2 && parse_long_arg(argv[1], &n) < 0) {
+    {
+        int trap_status;
+        if (trap_default_status(&trap_status))
+            n = trap_status;
+    }
+    if (i < argc && parse_long_arg(argv[i], &n) < 0) {
         fprintf(stderr, "crush: return: '%s': numeric argument "
-                        "required\n", argv[1]);
+                        "required\n", argv[i]);
         return 1;
     }
     flow_set(FLOW_RETURN, 1, (int)(n & 0xFF));
@@ -1872,7 +2160,7 @@ static int bi_trap(char **argv, int argc) {
         return trap_print(stdout);
     if (strcmp(argv[1], "-l") == 0) {
         for (int sig = 1; sig < 32; sig++)
-            printf("%d %s\n", sig, crush_signal_name(sig));
+            printf("%d %s\n", sig, crush_signal_name_bare(sig));
         return 0;
     }
     int i = 1;
@@ -1880,8 +2168,9 @@ static int bi_trap(char **argv, int argc) {
     if (strcmp(argv[i], "-p") == 0) {
         print_only = 1;
         i++;
+        if (i < argc && strcmp(argv[i], "--") == 0) i++;
         if (i >= argc)
-            return trap_print(stdout);
+            return trap_print_all(stdout);
     } else if (strcmp(argv[i], "--") == 0) {
         i++;
         if (i >= argc) return trap_print(stdout);
@@ -1890,22 +2179,35 @@ static int bi_trap(char **argv, int argc) {
         int rc = 0;
         for (; i < argc; i++) {
             int sig = trap_signal_number(argv[i]);
-            const Trap *t = sig >= 0 ? trap_get(sig) : NULL;
-            if (!t) {
+            if (sig < 0 || sig > CRUSH_TRAP_MAX) {
                 fprintf(stderr, "crush: trap: '%s' is not a "
                                 "signal name\n", argv[i]);
                 rc = 1;
-            } else if (t->state == TRAP_ACTION) {
-                printf("trap -- '%s' %s\n", t->action,
-                       sig == 0 ? "EXIT"
-                                : crush_signal_name(sig));
-            } else if (t->state == TRAP_IGNORE) {
-                printf("trap -- '' %s\n",
-                       sig == 0 ? "EXIT"
-                                : crush_signal_name(sig));
+            } else {
+                trap_print_one(stdout, sig);
             }
         }
         return rc;
+    }
+    /* A numeric first operand is a signal to reset, not an
+     * action: `trap 2 QUIT` resets INT and QUIT. */
+    {
+        char *end = NULL;
+        long v = strtol(argv[i], &end, 10);
+        if (end != argv[i] && *end == '\0' && v >= 0 &&
+            v <= CRUSH_TRAP_MAX) {
+            int rc = 0;
+            for (; i < argc; i++) {
+                int sig = trap_signal_number(argv[i]);
+                if (sig < 0 || trap_set(sig, NULL) < 0) {
+                    fprintf(stderr,
+                            "crush: trap: '%s' is not a signal "
+                            "name\n", argv[i]);
+                    rc = 1;
+                }
+            }
+            return rc;
+        }
     }
     const char *action = argv[i++];
     if (i >= argc) {
@@ -1939,14 +2241,19 @@ static int bi_trap(char **argv, int argc) {
 }
 
 static int bi_eval(char **argv, int argc) {
-    if (argc == 1) return 0;
+    int start = 1;
+    if (start < argc && strcmp(argv[start], "--") == 0) start++;
+    if (start >= argc) return 0;
     StrBuf b = {0};
-    for (int i = 1; i < argc; i++) {
-        if (i > 1) sb_putc(&b, ' ');
+    for (int i = start; i < argc; i++) {
+        if (i > start) sb_putc(&b, ' ');
         sb_puts(&b, argv[i]);
     }
     char *text = sb_steal(&b);
-    int status = run_line(text);
+    int blank = 1;
+    for (const char *p = text; *p; p++)
+        if (*p != ' ' && *p != '\t' && *p != '\n') blank = 0;
+    int status = blank ? 0 : run_line(text);
     free(text);
     return status;
 }
@@ -1973,6 +2280,11 @@ static int bi_getopts(char **argv, int argc) {
     char **args = argc > 3 ? argv + 3 : g_script_argv;
     int nargs = argc > 3 ? argc - 3 : g_script_argc;
     int opt = crush_getopts(argv[1], args, nargs);
+    if (opt == -2) {
+        fprintf(stderr, "crush: getopts: OPTIND/OPTARG: "
+                        "readonly variable\n");
+        return 1;
+    }
     char value[2] = {(char)(opt < 0 ? '?' : opt), '\0'};
     if (var_set(argv[2], value) < 0) {
         fprintf(stderr, "crush: getopts: %s: readonly variable\n",
@@ -1983,40 +2295,48 @@ static int bi_getopts(char **argv, int argc) {
 }
 
 static int bi_command(char **argv, int argc) {
-    /* Execution is resolved by the executor (skipping function
-     * lookup); -v/-V reporting lives here, as does the
+    /* Execution is normally resolved by the executor (skipping
+     * function lookup); -v/-V reporting lives here, as does the
      * fallback for direct callers. */
     int i = 1;
     int mode = 0; /* 'v' or 'V' */
-    while (i < argc) {
-        if (strcmp(argv[i], "-v") == 0) mode = 'v';
-        else if (strcmp(argv[i], "-V") == 0) mode = 'V';
-        else if (strcmp(argv[i], "-p") == 0) { /* default PATH */ }
-        else if (strcmp(argv[i], "--") == 0) { i++; break; }
-        else break;
-        i++;
+    int default_path = 0;
+    for (; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--") == 0) { i++; break; }
+        if (a[0] != '-' || a[1] == '\0') break;
+        if (strspn(a + 1, "pvV") != strlen(a + 1)) break;
+        for (const char *p = a + 1; *p; p++) {
+            if (*p == 'p') default_path = 1;
+            else mode = *p;
+        }
     }
-    if (i >= argc) return 0;
+    if (i >= argc) return mode ? 1 : 0;
     const char *name = argv[i];
     if (mode == 'v') {
         const char *alias = alias_get(name);
         if (alias) {
-            printf("alias %s='%s'\n", name, alias);
+            printf("alias ");
+            print_alias(name, alias);
             return 0;
         }
         if (is_shell_keyword(name) || function_get(name) ||
-            is_builtin(name)) {
+            is_intrinsic_builtin(name)) {
             printf("%s\n", name);
             return 0;
         }
         if (strchr(name, '/')) {
             if (access(name, X_OK) == 0) {
-                printf("%s\n", name);
+                char *abs = absolute_path(name);
+                printf("%s\n", abs);
+                free(abs);
                 return 0;
             }
             return 1;
         }
-        char *found = search_path(name, X_OK);
+        char *found = search_path_ex(
+            name, X_OK,
+            default_path ? crush_default_path() : NULL);
         if (found) {
             printf("%s\n", found);
             free(found);
@@ -2025,14 +2345,36 @@ static int bi_command(char **argv, int argc) {
         return 1;
     }
     if (mode == 'V')
-        return describe_command(name, 1, 0);
-    if (is_builtin(name))
-        return run_builtin(argv + i, argc - i);
-    /* External fallback for direct callers. */
+        return describe_command_ex(name, 1, 0, 1, default_path);
+    /* Nested `command command ...` and direct callers. */
+    if (strcmp(name, "command") == 0)
+        return bi_command(argv + i, argc - i);
+    if (is_builtin(name) &&
+        !(shell_option_get(OPT_POSIX) &&
+          is_crush_only_builtin(name))) {
+        if (shell_option_get(OPT_POSIX) &&
+            !is_intrinsic_builtin(name) && !strchr(name, '/')) {
+            char *found = search_path_ex(
+                name, X_OK,
+                default_path ? crush_default_path() : NULL);
+            if (!found) {
+                fprintf(stderr, "crush: %s: command not found\n",
+                        name);
+                return 127;
+            }
+            free(found);
+        }
+        crush_no_special_fatal++;
+        int rc = run_builtin(argv + i, argc - i);
+        crush_no_special_fatal--;
+        return rc;
+    }
     fflush(NULL);
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (pid == 0) {
+        if (default_path)
+            var_export("PATH", crush_default_path());
         int status = crush_exec_replace(argv + i, argc - i);
         _exit(status & 0xFF);
     }
@@ -2112,6 +2454,7 @@ static int bi_read(char **argv, int argc) {
         fflush(stderr);
     }
     StrBuf line = {0};
+    StrBuf esc = {0}; /* per-byte: escaped by backslash */
     int got_any = 0;
     int hit_delim = 0;
     for (;;) {
@@ -2134,18 +2477,20 @@ static int bi_read(char **argv, int argc) {
         if (!raw && c == '\\') {
             char next;
             ssize_t m = read(fd, &next, 1);
-            if (m <= 0) {
-                sb_putc(&line, '\\');
-                break;
-            }
+            if (m <= 0)
+                break; /* orphan backslash is ignored */
             if (next == '\n' && delim == '\n')
                 continue; /* line continuation */
             sb_putc(&line, next);
+            sb_putc(&esc, 1);
             continue;
         }
         sb_putc(&line, c);
+        sb_putc(&esc, 0);
     }
     char *text = sb_steal(&line);
+    char *escaped = sb_steal(&esc);
+    size_t text_len = strlen(text);
     int rc = hit_delim ? 0 : 1;
     if (!got_any && !hit_delim)
         rc = 1;
@@ -2153,49 +2498,95 @@ static int bi_read(char **argv, int argc) {
     if (nvars == 0) {
         if (var_set("REPLY", text) < 0) rc = 1;
         free(text);
+        free(escaped);
         return rc;
     }
-    /* Split on IFS into the named variables; the last keeps
-     * the remainder, trimmed of leading/trailing IFS
-     * whitespace. */
+    /* Field splitting on IFS; escaped characters never act
+     * as delimiters. IFS whitespace sequences delimit once
+     * and are ignored at the ends; each non-whitespace IFS
+     * character delimits a field, with adjacent IFS
+     * whitespace ignored. The last variable takes the
+     * remainder, trimmed of trailing IFS whitespace (and of
+     * a trailing delimiter sequence when it is exactly the
+     * last field). */
     const char *ifs = var_get("IFS");
     if (!ifs) ifs = " \t\n";
-    const char *p = text;
+    size_t pos = 0;
     for (int k = 0; k < nvars; k++) {
         const char *name = argv[i + k];
         char *value;
-        if (k == nvars - 1) {
-            while (*p && strchr(ifs, *p) &&
-                   (*p == ' ' || *p == '\t' || *p == '\n'))
-                p++;
-            value = xstrdup(p);
-            size_t len = strlen(value);
-            while (len > 0 && strchr(ifs, value[len - 1]) &&
-                   (value[len - 1] == ' ' ||
-                    value[len - 1] == '\t' ||
-                    value[len - 1] == '\n'))
-                value[--len] = '\0';
+        if (!*ifs) {
+            value = k == 0 ? xstrdup(text) : xstrdup("");
+            pos = text_len;
+        } else if (k == nvars - 1) {
+            /* Skip leading IFS whitespace. */
+            while (pos < text_len && !escaped[pos] &&
+                   strchr(ifs, text[pos]) &&
+                   (text[pos] == ' ' || text[pos] == '\t' ||
+                    text[pos] == '\n'))
+                pos++;
+            size_t end = text_len;
+            while (end > pos && !escaped[end - 1] &&
+                   strchr(ifs, text[end - 1]) &&
+                   (text[end - 1] == ' ' || text[end - 1] == '\t' ||
+                    text[end - 1] == '\n'))
+                end--;
+            /* If the remainder is a single field followed by
+             * a delimiter sequence, drop the sequence:
+             * "C - " with IFS=' -' is just "C", while
+             * "C-C -" keeps its trailing '-'. */
+            size_t scan = pos;
+            int single = 1;
+            while (scan < end) {
+                if (!escaped[scan] && strchr(ifs, text[scan])) {
+                    size_t d = scan;
+                    int saw_nonws = 0;
+                    while (d < end && !escaped[d] &&
+                           strchr(ifs, text[d])) {
+                        int ws = text[d] == ' ' ||
+                                 text[d] == '\t' ||
+                                 text[d] == '\n';
+                        if (!ws) {
+                            if (saw_nonws) break;
+                            saw_nonws = 1;
+                        }
+                        d++;
+                    }
+                    if (d < end)
+                        single = 0;
+                    else
+                        end = scan;
+                    break;
+                }
+                scan++;
+            }
+            (void)single;
+            value = xstrndup(text + pos, end - pos);
+            pos = text_len;
         } else {
-            while (*p && strchr(ifs, *p) &&
-                   (*p == ' ' || *p == '\t' || *p == '\n'))
-                p++;
-            const char *start = p;
-            while (*p && !strchr(ifs, *p)) p++;
-            value = xstrndup(start, (size_t)(p - start));
-            /* Consume one delimiter sequence. */
+            while (pos < text_len && !escaped[pos] &&
+                   strchr(ifs, text[pos]) &&
+                   (text[pos] == ' ' || text[pos] == '\t' ||
+                    text[pos] == '\n'))
+                pos++;
+            size_t start = pos;
+            while (pos < text_len &&
+                   (escaped[pos] || !strchr(ifs, text[pos])))
+                pos++;
+            value = xstrndup(text + start, pos - start);
+            /* Consume one delimiter sequence: IFS whitespace,
+             * optionally one non-whitespace delimiter, then
+             * IFS whitespace. */
             int saw_nonws = 0;
-            while (*p && strchr(ifs, *p)) {
-                int ws = *p == ' ' || *p == '\t' || *p == '\n';
+            while (pos < text_len && !escaped[pos] &&
+                   strchr(ifs, text[pos])) {
+                int ws = text[pos] == ' ' || text[pos] == '\t' ||
+                         text[pos] == '\n';
                 if (!ws) {
                     if (saw_nonws) break;
                     saw_nonws = 1;
                 }
-                p++;
-                if (saw_nonws && ws) {
-                    /* trailing IFS whitespace joins the
-                     * delimiter; keep consuming it only */
-                    continue;
-                }
+                pos++;
             }
         }
         if (var_set(name, value) < 0) {
@@ -2206,6 +2597,7 @@ static int bi_read(char **argv, int argc) {
         free(value);
     }
     free(text);
+    free(escaped);
     return rc;
 }
 
@@ -2545,20 +2937,35 @@ static int bi_umask(char **argv, int argc) {
             ok = 0;
             break;
         }
-        char op = *p++;
-        int perms = 0;
-        for (; *p; p++) {
-            if (*p == 'r') perms |= 0444;
-            else if (*p == 'w') perms |= 0222;
-            else if (*p == 'x') perms |= 0111;
-            else if (*p == 'X') perms |= 0111;
-            else if (*p == 's' || *p == 't') { /* ignored */ }
-            else { ok = 0; break; }
+        /* One clause may carry several operations: u=r+w,
+         * u+w=r+x, g=u (copy another class's permissions). */
+        while (*p == '+' || *p == '-' || *p == '=') {
+            char op = *p++;
+            int perms = 0;
+            if (*p == 'u' || *p == 'g' || *p == 'o') {
+                int src = *p == 'u' ? (allowed >> 6) & 7
+                          : *p == 'g' ? (allowed >> 3) & 7
+                                      : allowed & 7;
+                perms = (src << 6) | (src << 3) | src;
+                p++;
+            } else {
+                for (; *p && *p != '+' && *p != '-' && *p != '=';
+                     p++) {
+                    if (*p == 'r') perms |= 0444;
+                    else if (*p == 'w') perms |= 0222;
+                    else if (*p == 'x' || *p == 'X') perms |= 0111;
+                    else if (*p == 's' || *p == 't') { }
+                    else { ok = 0; break; }
+                }
+                if (!ok) break;
+            }
+            perms &= who;
+            if (op == '+') allowed |= (mode_t)perms;
+            else if (op == '-') allowed &= (mode_t)~perms;
+            else allowed = (allowed & (mode_t)~who) | (mode_t)perms;
         }
-        perms &= who;
-        if (op == '+') allowed |= (mode_t)perms;
-        else if (op == '-') allowed &= (mode_t)~perms;
-        else allowed = (allowed & (mode_t)~who) | (mode_t)perms;
+        if (*p != '\0')
+            ok = 0;
         clause = comma ? comma + 1 : NULL;
     }
     free(copy);
@@ -2937,13 +3344,21 @@ int run_builtin(char **argv, int argc) {
     if (strcmp(n, "pwd") == 0) {
         int physical = 0;
         for (int i = 1; i < argc; i++) {
-            if (strcmp(argv[i], "-P") == 0) physical = 1;
-            else if (strcmp(argv[i], "-L") == 0) physical = 0;
-            else if (strcmp(argv[i], "--") == 0) break;
-            else {
+            const char *a = argv[i];
+            if (strcmp(a, "--") == 0) {
+                if (i + 1 < argc) {
+                    fprintf(stderr, "usage: pwd [-L|-P]\n");
+                    return 1;
+                }
+                break;
+            }
+            if (a[0] != '-' || a[1] == '\0' ||
+                strspn(a + 1, "LP") != strlen(a + 1)) {
                 fprintf(stderr, "usage: pwd [-L|-P]\n");
                 return 1;
             }
+            for (const char *p = a + 1; *p; p++)
+                physical = *p == 'P';
         }
         char cwd[PATH_MAX];
         if (!getcwd(cwd, sizeof(cwd))) {
@@ -2951,12 +3366,14 @@ int run_builtin(char **argv, int argc) {
             return 1;
         }
         if (!physical) {
-            /* Logical pwd: $PWD when it names this directory. */
+            /* Logical pwd: $PWD when absolute with no dot or
+             * dot-dot components (POSIX; not inode-checked, so
+             * cd -L link/../dev reports the logical path). */
             const char *pwd = var_get("PWD");
-            struct stat a, b;
             if (pwd && *pwd == '/' &&
-                stat(pwd, &a) == 0 && stat(cwd, &b) == 0 &&
-                a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
+                !strstr(pwd, "/./") && !strstr(pwd, "/../") &&
+                strcmp(pwd + strlen(pwd) - 2, "/.") != 0 &&
+                strcmp(pwd + strlen(pwd) - 3, "/..") != 0) {
                 printf("%s\n", pwd);
                 return 0;
             }
@@ -2965,24 +3382,29 @@ int run_builtin(char **argv, int argc) {
         return 0;
     }
     if (strcmp(n, "exit") == 0) {
-        if (argc > 2) {
+        int i = 1;
+        if (i < argc && strcmp(argv[i], "--") == 0) i++;
+        if (argc - i > 1) {
             fprintf(stderr, "crush: exit: too many arguments\n");
             return 1;
         }
-        if (argc == 2) {
+        if (i < argc) {
             char *end = NULL;
-            long code = strtol(argv[1], &end, 10);
-            if (end == argv[1] || *end != '\0') {
+            long code = strtol(argv[i], &end, 10);
+            if (end == argv[i] || *end != '\0') {
                 fprintf(stderr,
                         "crush: exit: '%s': numeric argument required\n",
-                        argv[1]);
+                        argv[i]);
                 g_should_exit = 1;
                 g_exit_code = 2;
                 return 2;
             }
             g_exit_code = (int)(code & 0xFF); /* like a process exit */
         } else {
-            g_exit_code = g_last_status;
+            int trap_status;
+            g_exit_code = trap_default_status(&trap_status)
+                              ? trap_status
+                              : g_last_status;
         }
         g_should_exit = 1;
         return g_exit_code;

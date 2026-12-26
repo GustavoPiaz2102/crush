@@ -88,6 +88,14 @@ int crush_parse_args(int argc, char **argv, CrushOptions *out)
             i++;
             break; /* next argument is the script, even if dashed */
         }
+        if (strcmp(arg, "--posix") == 0) {
+            shell_option_set(OPT_POSIX, 1);
+            continue;
+        }
+        if (strcmp(arg, "--login") == 0) {
+            out->login = 1;
+            continue;
+        }
         if (strcmp(arg, "--trace") == 0) {
             out->trace = 1;
             continue;
@@ -142,6 +150,12 @@ int crush_parse_args(int argc, char **argv, CrushOptions *out)
                 case 's':
                     if (on) out->read_stdin = 1;
                     break;
+                case 'i':
+                    out->interactive = on ? 1 : -1;
+                    break;
+                case 'l':
+                    if (on) out->login = 1;
+                    break;
                 case 'h':
                     if (on) out->show_help = 1;
                     else shell_option_set(OPT_HASHALL, 0);
@@ -167,9 +181,60 @@ int crush_parse_args(int argc, char **argv, CrushOptions *out)
                     break;
                 }
                 case 'c': {
-                    /* The command is the rest of this argument
-                     * or the next argument. */
-                    const char *command = p[1] ? p + 1 : NULL;
+                    /* -cm/-cme: option letters after c are
+                     * flags, command is next argument. A rest
+                     * that is not all option letters is the
+                     * command itself. */
+                    const char *rest = p + 1;
+                    int rest_is_flags = *rest != '\0';
+                    for (const char *q = rest; *q; q++)
+                        if (!strchr("euxCfabmnvshil", *q))
+                            rest_is_flags = 0;
+                    if (rest_is_flags) {
+                        for (const char *q = rest; *q; q++) {
+                            switch (*q) {
+                            case 'e': out->errexit = on; break;
+                            case 'u': out->nounset = on; break;
+                            case 'x': out->xtrace = on; break;
+                            case 'm':
+                                shell_option_set(OPT_MONITOR, on);
+                                break;
+                            case 'i':
+                                out->interactive = on ? 1 : -1;
+                                break;
+                            case 'l':
+                                if (on) out->login = 1;
+                                break;
+                            case 'C':
+                                shell_option_set(OPT_NOCLOBBER, on);
+                                break;
+                            case 'f':
+                                shell_option_set(OPT_NOGLOB, on);
+                                break;
+                            case 'a':
+                                shell_option_set(OPT_ALLEXPORT, on);
+                                break;
+                            case 'b':
+                                shell_option_set(OPT_NOTIFY, on);
+                                break;
+                            case 'n':
+                                shell_option_set(OPT_NOEXEC, on);
+                                break;
+                            case 'v':
+                                shell_option_set(OPT_VERBOSE, on);
+                                break;
+                            case 's':
+                                if (on) out->read_stdin = 1;
+                                break;
+                            case 'h':
+                                shell_option_set(OPT_HASHALL, on);
+                                break;
+                            default: break;
+                            }
+                        }
+                        rest = "";
+                    }
+                    const char *command = *rest ? rest : NULL;
                     int cmd_index = i;
                     if (!command) {
                         if (i + 1 >= argc) {
@@ -181,6 +246,15 @@ int crush_parse_args(int argc, char **argv, CrushOptions *out)
                         command = argv[i + 1];
                         cmd_index = i + 1;
                         consumed_next = 1;
+                    }
+                    /* A first operand of "-" or "--" after -c is
+                     * ignored: the following operand is the
+                     * command string (POSIX startup rule). */
+                    if ((strcmp(command, "-") == 0 ||
+                         strcmp(command, "--") == 0) &&
+                        cmd_index + 1 < argc) {
+                        command = argv[cmd_index + 1];
+                        cmd_index++;
                     }
                     out->command = command;
                     /* POSIX: first argument after the command
@@ -210,8 +284,12 @@ int crush_parse_args(int argc, char **argv, CrushOptions *out)
             if (out->command)
                 break;
             if (out->read_stdin) {
-                out->script_argv = &argv[i + 1];
-                out->script_argc = argc - (i + 1);
+                int first = i + 1;
+                if (first < argc &&
+                    strcmp(argv[first], "--") == 0)
+                    first++; /* `-s -- args`: -- is not $1 */
+                out->script_argv = &argv[first];
+                out->script_argc = argc - first;
                 i = argc;
                 break;
             }
@@ -277,19 +355,26 @@ void shell_restore_signal(int sig)
 
 void shell_install_signals(void)
 {
-    /* The shell itself must survive Ctrl-C/Ctrl-\/Ctrl-Z, in
-     * scripts too; children reset these to SIG_DFL in
-     * exec_pipeline(). A signal the user has trapped keeps the
-     * trap's disposition instead. (trap - SIG is different: it
-     * restores the default, via shell_restore_signal().) */
-    struct sigaction ign;
-    memset(&ign, 0, sizeof(ign));
-    ign.sa_handler = SIG_IGN;
-    sigemptyset(&ign.sa_mask);
-    static const int ignored[] = { SIGINT, SIGQUIT, SIGTSTP };
-    for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++)
-        if (!signal_is_trapped(ignored[i]))
-            sigaction(ignored[i], &ign, NULL);
+    /* An interactive shell must survive Ctrl-C/Ctrl-\/Ctrl-Z;
+     * a non-interactive shell keeps the default disposition, so
+     * `kill -INT $$` in a script kills it (POSIX). Children
+     * reset these to SIG_DFL in exec_pipeline(). A signal the
+     * user has trapped keeps the trap's disposition instead.
+     * (trap - SIG is different: it restores the default, via
+     * shell_restore_signal().) Signals ignored on entry stay
+     * ignored: only install SIG_IGN interactively, and never
+     * reset an inherited ignore to SIG_DFL here. */
+    if (g_interactive) {
+        struct sigaction ign;
+        memset(&ign, 0, sizeof(ign));
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        static const int ignored[] = { SIGINT, SIGQUIT, SIGTSTP };
+        for (size_t i = 0;
+             i < sizeof(ignored) / sizeof(ignored[0]); i++)
+            if (!signal_is_trapped(ignored[i]))
+                sigaction(ignored[i], &ign, NULL);
+    }
 
     struct sigaction chld;
     memset(&chld, 0, sizeof(chld));
@@ -365,7 +450,8 @@ int run_repl(void)
     int eof_warned = 0;
     int exit_warned = 0;
 
-    if (g_interactive) {
+    if (g_interactive && isatty(STDIN_FILENO) &&
+        !g_invoked_as_sh && !shell_option_get(OPT_POSIX)) {
         char *greeting = crush_greeting_line();
         if (greeting) {
             printf("%s\n", greeting);
@@ -387,7 +473,19 @@ int run_repl(void)
         if (g_should_exit)
             return g_exit_code;
 
-        char *prompt = build_prompt(last_duration);
+        char *prompt;
+        if (!isatty(STDIN_FILENO)) {
+            prompt = xstrdup(""); /* -i on a pipe: no prompt */
+        } else if (g_invoked_as_sh ||
+                   shell_option_get(OPT_POSIX)) {
+            const char *ps1 = var_get("PS1");
+            if (!ps1 || expand_dquoted(ps1, &prompt) < 0) {
+                free(prompt = NULL);
+                prompt = xstrdup(geteuid() == 0 ? "# " : "$ ");
+            }
+        } else {
+            prompt = build_prompt(last_duration);
+        }
         /* OSC 7 + OSC 133;A + title; the editor adds OSC 133;B
          * after printing the prompt. No-ops when integration is
          * off or stdout is not a terminal. */
@@ -424,9 +522,16 @@ int run_repl(void)
             free(line);
             continue; /* keep status/duration for the next prompt */
         }
-        if (g_interactive)
+        if (g_interactive && isatty(STDIN_FILENO) &&
+            !g_invoked_as_sh)
             history_add(line); /* before running: `history` sees itself */
         crush_terminal_command_start(); /* OSC 133;C */
+        if (shell_option_get(OPT_VERBOSE) &&
+            !isatty(STDIN_FILENO)) {
+            fputs(line, stderr);
+            fputc('\n', stderr);
+            fflush(stderr);
+        }
         double start = now_seconds();
         run_line(line);
         last_duration = now_seconds() - start;
@@ -457,12 +562,37 @@ int run_repl(void)
 /* Whole-program entry                                                 */
 /* ------------------------------------------------------------------ */
 
+/* Run a startup file if it exists and is readable; silently
+ * skip otherwise (profile/ENV semantics). */
+static void run_startup_file(const char *path)
+{
+    if (!path || !*path || access(path, R_OK) != 0)
+        return;
+    run_script_file_ex(path, 1);
+}
+
 int crush_main(int argc, char **argv)
 {
     g_shell_pid = getpid();
     g_last_status = 0;
     g_should_exit = 0;
     g_exit_code = 0;
+
+    /* Invoked-as-sh / login detection from argv[0]: basename
+     * "sh" or "-sh" enables POSIX mode with no crush config,
+     * startup, history or greeting; a leading '-' is a login
+     * shell. */
+    if (argc > 0 && argv[0] && argv[0][0]) {
+        const char *base = strrchr(argv[0], '/');
+        base = base ? base + 1 : argv[0];
+        if (base[0] == '-')
+            g_login_shell = 1;
+        const char *name = base[0] == '-' ? base + 1 : base;
+        if (strcmp(name, "sh") == 0) {
+            g_invoked_as_sh = 1;
+            shell_option_set(OPT_POSIX, 1);
+        }
+    }
 
     CrushOptions opts;
     if (crush_parse_args(argc, argv, &opts) != 0)
@@ -476,8 +606,19 @@ int crush_main(int argc, char **argv)
         return CRUSH_EXIT_OK;
     }
 
-    g_interactive = !opts.command && !opts.script_path &&
-                    !opts.read_stdin && isatty(STDIN_FILENO);
+    if (opts.login)
+        g_login_shell = 1;
+    if (opts.interactive > 0)
+        g_interactive = 1; /* -i forces interactive semantics */
+    else if (opts.interactive < 0)
+        g_interactive = 0;
+    else
+        g_interactive = !opts.command && !opts.script_path &&
+                        isatty(STDIN_FILENO);
+
+    if (g_interactive && isatty(STDIN_FILENO) &&
+        !opts.command && !opts.script_path)
+        shell_option_set(OPT_MONITOR, 1);
 
     /* Variable table before config, so startup.crush sees the
      * imported environment and its assignments are shell
@@ -502,11 +643,36 @@ int crush_main(int argc, char **argv)
     if (opts.nounset) shell_option_set(OPT_NOUNSET, 1);
     if (opts.xtrace) shell_option_set(OPT_XTRACE, 1);
 
+    trap_init_ignored();
     /* Signals before config: startup.crush runs commands, and a
      * Ctrl-C there must not kill the shell. */
     shell_install_signals();
 
-    config_load(); /* resets to defaults, applies JSON, runs script */
+    config_load(); /* resets to defaults, applies JSON, runs script
+                      (all skipped when invoked as sh) */
+    if (g_invoked_as_sh && !g_should_exit) {
+        /* POSIX sh startup: login shells read /etc/profile then
+         * $HOME/.profile; interactive shells then expand and
+         * read $ENV. */
+        if (g_login_shell) {
+            run_startup_file("/etc/profile");
+            const char *home = var_get("HOME");
+            if (home && *home && !g_should_exit) {
+                char *profile = path_join(home, ".profile");
+                run_startup_file(profile);
+                free(profile);
+            }
+        }
+        if (g_interactive && !g_should_exit) {
+            const char *env = var_get("ENV");
+            if (env && *env) {
+                char *path = NULL;
+                if (expand_value_ex(env, &path, NULL) == 0)
+                    run_startup_file(path);
+                free(path);
+            }
+        }
+    }
     if (opts.trace)
         g_trace = 1; /* CLI --trace wins over the config file */
     g_last_status = 0; /* clean slate: startup failures don't
@@ -516,7 +682,8 @@ int crush_main(int argc, char **argv)
                               honoured by run_repl() instead */
 
     int status;
-    if (opts.script_path && strcmp(opts.script_path, "config") == 0) {
+    if (!g_invoked_as_sh && opts.script_path &&
+        strcmp(opts.script_path, "config") == 0) {
         /* `crush config`: personalisation manager. config.json is
          * already loaded above; startup.crush did not run because
          * this is not an interactive session (g_interactive is 0
@@ -531,16 +698,18 @@ int crush_main(int argc, char **argv)
         }
     } else if (opts.command) {
         status = run_command_string(opts.command);
-    } else if (opts.read_stdin) {
+    } else if (!g_interactive && !opts.script_path) {
         status = run_stdin_script();
-    } else if (opts.script_path) {
+    } else if (opts.script_path &&
+               !(opts.read_stdin && g_interactive)) {
         if (strcmp(opts.script_path, "-") == 0)
             status = run_stdin_script();
         else
             status = run_script_file(opts.script_path);
         if (g_should_exit)
             status = g_exit_code;
-    } else if (g_interactive) {
+    } else if (g_interactive && isatty(STDIN_FILENO) &&
+               !g_invoked_as_sh) {
         editor_init();
         history_load();
         status = run_repl();
@@ -556,7 +725,7 @@ int crush_main(int argc, char **argv)
      * path (not for --help/--version, handled above, and not
      * for the configurator, which ran no shell program). Its
      * `exit n`, if any, replaces the status. */
-    int is_configurator = opts.script_path &&
+    int is_configurator = !g_invoked_as_sh && opts.script_path &&
                           strcmp(opts.script_path, "config") == 0;
     if (!is_configurator)
         status = trap_run_exit(status);

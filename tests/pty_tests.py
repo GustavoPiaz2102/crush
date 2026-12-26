@@ -1402,7 +1402,7 @@ def run_cases(work, home, base):
         s.send(b"q")
         chunk = s.send(b"alias gs\r")
         check("installed extra alias runs without restart",
-              "alias gs='git status'" in chunk, f"chunk: {chunk!r}")
+              "gs='git status'" in chunk, f"chunk: {chunk!r}")
         # Removing the extra inside crush undoes the live alias.
         s.send(b"crush config\r")
         s.send(b"5")
@@ -1432,7 +1432,7 @@ def run_cases(work, home, base):
         s.send(b"q")
         chunk = s.send(b"alias gs\r")
         check("user-redefined alias survives extra removal",
-              "alias gs='echo my-gs'" in chunk, f"chunk: {chunk!r}")
+              "gs='echo my-gs'" in chunk, f"chunk: {chunk!r}")
     finally:
         s.close()
 
