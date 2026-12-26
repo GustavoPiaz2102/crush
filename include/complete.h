@@ -15,10 +15,14 @@
  * Context rules:
  *  - First word of a command (start of line, or after `|`, `;`,
  *    `&&`, `||`, `&`, skipping `VAR=value` prefixes and the
- *    `timeout`/`sudo`/`command`/`env` prefixes): builtin names
- *    (including `ls` and `crush`), alias names and executables
+ *    `timeout`/`sudo`/`command`/`env`/`exec` prefixes, and after
+ *    the POSIX openers `if`/`then`/`elif`/`else`/`while`/`until`/
+ *    `do`/`{`/`!`): builtin names (including `ls` and `crush`),
+ *    POSIX reserved words, alias names and executables
  *    found on $PATH — or filesystem paths when the word already
- *    contains a `/`.
+ *    contains a `/`. Inside `$(...)` and backticks the same
+ *    command completion applies; inside `$((...))` bare variable
+ *    names are offered instead.
  *  - Starter specs with descriptions: `git` subcommands and
  *    branch names after checkout/switch/merge/rebase (read from
  *    .git/refs, no fork), the `crush` subcommands
@@ -69,7 +73,8 @@ typedef enum {
     COMPLETION_DIRECTORY,   /**< Directory (trailing `/`). */
     COMPLETION_FILE,        /**< Non-directory filesystem path. */
     COMPLETION_VARIABLE,    /**< $VAR or export/unset name. */
-    COMPLETION_JOB          /**< %job id. */
+    COMPLETION_JOB,         /**< %job id. */
+    COMPLETION_KEYWORD      /**< POSIX reserved word: if/for/case… */
 } CompletionKind;
 
 /**

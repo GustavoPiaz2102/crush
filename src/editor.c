@@ -1070,6 +1070,8 @@ static void alt_dot(Editor *e)
  */
 static void try_abbr_expand(Editor *e)
 {
+    if (shell_option_get(OPT_POSIX))
+        return; /* abbreviations are off in POSIX mode */
     if (e->cursor == 0 || e->menu_open || e->search_open)
         return;
     size_t end = e->cursor;
@@ -1893,18 +1895,34 @@ static char *read_physical_tty(const char *prompt, int continuation,
 /** Plain getline() fallback: no prompt, EOF maps to EDITOR_EOF. */
 static char *read_physical_plain(EditorResult *result)
 {
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n = getline(&line, &cap, stdin);
-    if (n < 0) {
-        free(line);
+    /* Byte-wise: stdio buffering must not consume input that
+     * belongs to commands the shell runs (read builtin). */
+    StrBuf sb = {0};
+    int got_any = 0;
+    for (;;) {
+        char c;
+        ssize_t n = read(STDIN_FILENO, &c, 1);
+        if (n < 0) {
+            if (errno == EINTR && !g_terminate_sig)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        got_any = 1;
+        if (c == '\n')
+            break;
+        sb_putc(&sb, c);
+    }
+    if (!got_any) {
+        sb_free(&sb);
         *result = EDITOR_EOF;
         return NULL;
     }
-    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
-        line[--n] = '\0';
+    while (sb.len > 0 && sb.buf[sb.len - 1] == '\r')
+        sb.buf[--sb.len] = '\0';
     *result = EDITOR_OK;
-    return line;
+    return sb_steal(&sb);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1913,7 +1931,7 @@ static char *read_physical_plain(EditorResult *result)
 
 static int needs_continuation(const char *line)
 {
-    return lex_line_incomplete(line) != 0;
+    return lex_program_incomplete(line) != 0;
 }
 
 char *editor_readline(const char *prompt, EditorResult *result)

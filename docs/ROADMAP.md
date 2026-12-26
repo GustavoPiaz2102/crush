@@ -16,7 +16,7 @@ blocks. The comment at its definition says so.
 
 ## Current state
 
-Version **0.1.2**. A small interactive shell in C11 with no
+Version **0.2.0**. A small interactive shell in C11 with no
 dependencies beyond libc and libm — the line editor is crush's
 own, there is no readline. Its specialty is child-process
 control: jobs, `fg`/`bg`, reaping without zombies, and death
@@ -26,18 +26,39 @@ ghost autosuggestions, live syntax highlighting, a coloured and
 iconned native `ls`, a fisher-style configurator, and
 `startup.crush` created and loaded automatically.
 
+**POSIX cycle landed in 0.2.0:** command substitution,
+arithmetic, functions, here-docs, `if`/`for`/`while`/`case`,
+`trap`, `set` options and the full parameter-expansion set —
+backlog B1, B6, B7 and B8 taken together, since they share one
+grammar. The design brief (highlighting, completion,
+error-message voice, docs) is [POSIX.md](POSIX.md), with the
+integrator checklist verified against the built shell. The one
+deliberate divergence from POSIX `sh` is word splitting: off by
+default, opt in with `set -o wordsplit`.
+
 Working today:
 
-- **Language**: pipelines, `&&`, `||`, `;`, `&`, ordered
-  redirections (`>`, `>>`, `<`, `2>`, `2>&1`, `>&2`, `&>file`,
-  `3>file`, `2>&-`, …) applied strictly left to right; quotes and
-  escapes; `#` comments; syntax errors with a column and status 2;
-  incomplete lines continue.
-- **Expansion**: `$VAR`, `${VAR}`, `${VAR:-default}` and friends,
-  `$?`, `$$`, `$!`, `$0`..`$n`, `$#`, `$@`, `~`, `~/`, `~user`,
-  globbing. No word splitting after expansion, by design.
-  Abbreviations (`abbr`) expand visibly in the line; aliases win
-  over a same-named abbreviation.
+- **Language**: pipelines, `&&`, `||`, `;`, `&`, `!`, groups
+  `{ ...; }`, subshells `( ... )`, `if`/`elif`/`else`,
+  `for`/`while`/`until`, `case`, function definitions
+  (`name() { ...; }`, plus the `function` keyword), here-docs
+  (`<<EOF`, `<<'EOF'`, `<<-EOF`, several on one line) and
+  here-strings; ordered redirections (`>`, `>>`, `<`, `<>`,
+  `>|`, `2>`, `2>&1`, `>&2`, `&>file`, `3>file`, `2>&-`, and
+  dynamic targets like `>&$x`) applied strictly left to right;
+  quotes and escapes; `#` comments; syntax errors with a column
+  and status 2; incomplete lines continue. Reserved words are
+  only special in command position.
+- **Expansion**: `$VAR`, `${VAR}`, the full POSIX operator set
+  (`:-`, `:=`, `:?`, `:+` and bare forms, `${#VAR}`, `#`/`##`,
+  `%`/`%%` stripping), command substitution `$(...)` and
+  backticks, arithmetic `$((...))`, `$?`, `$$`, `$!`, `$0`..`$n`,
+  `$#`, `$@`, `$*`, `$-`, `$LINENO`, `~`, `~/`, `~user`,
+  globbing. Bash extensions: pattern substitution, substrings,
+  case modification. No word splitting after expansion by
+  design (`set -o wordsplit` opts in). Abbreviations (`abbr`)
+  expand visibly in the line; aliases win over a same-named
+  abbreviation.
 - **Aliases** in every command position (after `|`, `;`, `&&`,
   `||`, `&`), with chaining and the trailing-blank rule.
 - **Jobs**: whole-pipeline registration, running/stopped/done,
@@ -48,9 +69,14 @@ Working today:
   reports status 130.
 - **Builtins**: `cd`, `exit`, `export`, `unset`, `echo`, `pwd`,
   `history [<text>]`, `alias`/`unalias`, `abbr`, `source`/`.`,
-  `env`, `set trace`/`set pipefail`, `trace`, `type`, `ls`, `z`,
+  `env`, `set` (POSIX `-e/-u/-x/-a/-f/-C/-o` plus crush's
+  `set trace`/`set pipefail`), `trace`, `type`, `ls`, `z`,
   `prevd`, `nextd`, `dirh`, `crush [reload|config|doctor]`,
-  `help`, `true`, `false`, `:`. Plus autocd for path-like
+  `help`, `true`, `false`, `:`, and the POSIX set `return`,
+  `break`, `continue`, `local` (dynamically scoped), `trap`
+  (including `EXIT` and `CHLD`), `eval`, `exec`, `shift`,
+  `getopts`, `read`, `readonly`, `command`, `test`/`[`,
+  `umask`, `hash`, `ulimit`, `times`. Plus autocd for path-like
   directories, did-you-mean on command-not-found (status stays
   127, nothing auto-runs), the `timeout N cmd` prefix and
   `--trace` narration of fork/pipe/dup2/execvp.
@@ -97,17 +123,21 @@ Working today:
 - **History**: persistent, atomic `0600` saves, dedup,
   leading-space opt-out, saved even on SIGTERM/SIGHUP.
 
-Quality gate, verified from scratch at finalisation
+Quality gate, verified from scratch at POSIX integration
 (2026-12-26):
 
 - `make clean && make CC=gcc` and `make CC=clang` — zero
   warnings under `-Wall -Wextra` with both compilers.
-- `make test` — **277 golden + 162 PTY, all passing** (the PTY
-  suite covers ghost/highlight/search/menu, listings, the full
-  configurator cycle, `crush config` inside crush, startup
+- `make test` — **463 golden + 162 PTY, all passing** (464
+  entries in the golden runner, the last being the PTY suite; the
+  golden suite includes the POSIX language tests: substitution,
+  arithmetic, functions, here-docs, control flow, traps, `set`
+  options, dynamic-fd redirections; the PTY suite covers
+  ghost/highlight/search/menu, listings, the full configurator
+  cycle, `crush config` inside crush, startup
   creation/migration, the shipped examples, `NO_COLOR` and
   `TERM=dumb` degradations).
-- `make test-debug` — the same 277 + 162 under
+- `make test-debug` — the same 463 + 162 under
   AddressSanitizer + UBSan, leak detection on, no reports.
 - An independent PTY smoke of the headline flows (startup
   creation and alias, coloured/iconned `ls`, ghost text,
@@ -148,24 +178,31 @@ Quality gate, verified from scratch at finalisation
    examples checked, and the full quality gate re-run from
    scratch (gcc + clang, `make test`, `make test-debug`, PTY
    smoke).
+8. **POSIX cycle (0.2.0)** — the full POSIX `sh` language:
+   command substitution, arithmetic, functions with `local`,
+   here-docs, `if`/`for`/`while`/`until`/`case`, groups and
+   subshells, `trap`, `set` options, the parameter-expansion
+   set, and the POSIX builtins, with highlighting/completion
+   for the new syntax and no word splitting by default
+   (`set -o wordsplit` opts in). Backlog B1, B6, B7 and B8
+   retired; design brief and integrator checklist in
+   [POSIX.md](POSIX.md).
 
 ## Scope decisions
 
-These are deliberate, not oversights. crush scripts are
-sequences of commands joined by `&&`/`||`/`;`/`|`/`&`.
+These are deliberate, not oversights.
 
-- **No control flow or functions**: no `if`/`while`/`for`/`case`,
-  no `name() { ...; }`, no arrays, no `[[ ]]`. `exec`, `trap`,
-  `read`, `umask` and `ulimit` are also absent. (Backlog B8.)
-- **No command substitution or arithmetic**: `$(...)`, backticks
-  and `$((1 + 2))` are literal text. `${VAR#pat}`, `${VAR:?msg}`
-  and friends expand to empty. (Backlog B1 and B7.)
-- **No brace expansion or here-docs**: `{a,b}.txt`, `<<EOF` and
-  `<<<"text"` are not special; `**` is a plain glob, not
-  recursive. (Backlog B2 and B6.)
-- **No word splitting after expansion**: `X="a b"` then
-  `printf '[%s]\n' $X` prints one bracketed word. `$@`/`$*`
-  join with single spaces.
+- **POSIX, not bash**: arrays, `[[ ]]`, `select`, process
+  substitution and brace expansion stay out; `**` is a plain
+  glob, not recursive. `local`, the `function` keyword,
+  here-strings, `;&`/`;;&`, pattern substitution, substrings
+  and case modification are the accepted extensions,
+  documented as such.
+- **No word splitting after expansion by default**:
+  `X="a b"` then `printf '[%s]\n' $X` prints one bracketed
+  word. This is the one deliberate divergence from POSIX `sh`;
+  `set -o wordsplit` opts into field splitting. Quoted `"$@"`
+  always keeps its words.
 - **`timeout` is a prefix, not the coreutils program**: it
   shadows `/usr/bin/timeout` in command position and only
   accepts whole seconds (`timeout 2 cmd`, `timeout 2s cmd`).
@@ -202,22 +239,20 @@ cheapest-first items (pipefail, did-you-mean, `jobs -l`/`disown`,
 
 | Item | What | Cost |
 |---|---|---|
-| B1 | Command substitution `$(...)` | M |
 | B2 | Brace expansion and opt-in globstar | S–M |
 | B3 | Hooks and per-directory environment | M |
 | B4 | Shared history and universal variables | M |
 | B5 | Programmable completion specs | L |
-| B6 | Here-docs `<<EOF` and here-strings `<<<"text"` | M |
-| B7 | Arithmetic `$((...))` | M |
-| B8 | Functions and minimal control flow | L |
 | B9 | Editor depth: vi mode, autopair, edit-in-`$EDITOR`, undo | M |
 | B10 | Fuzzing harness and startup benchmark | M |
 
-Suggested order: B1 first, as the first real language jump, then
-B2; B8 is a scope decision of its own and should not start until
-B1/B6 have settled the multiline lexing story. `set -e` remains
-unbuilt and unpromised — it interacts badly with interactive use
-and needs its own decision.
+B1 (command substitution), B6 (here-docs), B7 (arithmetic) and
+B8 (functions and control flow) landed together as the POSIX
+cycle in 0.2.0 and are retired; B2 is next. Smaller known
+gaps from that cycle — here-doc body highlighting, a
+continuation prompt that names the open construct, nested
+`case` pattern tracking in highlighting — are recorded in
+[POSIX.md](POSIX.md#5-known-gaps-and-uncertain-items--integrator-checklist).
 
 ## Definition of done for the next cycle
 

@@ -68,7 +68,7 @@ int jobs_add(pid_t pid, const char *cmdline);
  *               killed-by-signal variant to stderr for each job that
  *               finished. Pass 0 for a silent sweep (builtins do).
  * @note Also clears `g_child_died`. Foreground children waited on
- *       directly by exec_pipeline()/jobs_wait() are not in the
+ *       directly by exec_node()/jobs_wait() are not in the
  *       table and are unaffected. Safe to call at any time from
  *       normal (non-signal) context; never blocks.
  */
@@ -88,6 +88,13 @@ Job *jobs_find(int id);
  * @note Call jobs_reap(0) first if the answer must be current.
  */
 Job *jobs_current(void);
+
+/** Most recent stopped job, else most recent unfinished. */
+Job *jobs_default(void);
+/** Resolve %n, %%, %+, %-, %string, %?string; NULL if none/ambiguous. */
+Job *jobs_find_spec(const char *spec);
+/** Clear table/cache in a forked subshell (jobs not inherited). */
+void jobs_clear_for_subshell(void);
 
 /**
  * @brief Wait in the foreground for a job to finish (`fg`).
@@ -239,6 +246,27 @@ int jobs_wait_spec(const char *spec);
 int jobs_wait_all(void);
 
 /**
+ * @brief Make job waits interruptible by a trapped signal.
+ * @param on 1 while the `wait` builtin is waiting, 0 otherwise.
+ * @note POSIX: `wait` returns at once with status 128 + signal
+ *       when a signal with a trap action arrives, leaving the
+ *       job in the table for a later `wait`; the trap action
+ *       then runs at the next command boundary. Foreground
+ *       pipelines and `fg` are not interruptible this way: their
+ *       trap actions run after the command finishes. SIGCHLD
+ *       never interrupts (see trap_pending_action_signal()).
+ */
+void jobs_wait_set_interruptible(int on);
+
+/**
+ * @brief The signal that interrupted the last job wait, if any.
+ * @return Signal number, or 0 when the wait finished normally.
+ *         Reading it clears it, so each interruption is
+ *         reported exactly once, by the `wait` builtin.
+ */
+int jobs_wait_interrupted(void);
+
+/**
  * @brief Print `[id] Stopped cmdline` to stderr and mark it reported,
  *        so jobs_reap() does not announce the same stop twice.
  * @param job The stopped job; must be a live table entry.
@@ -257,6 +285,9 @@ void jobs_notify_stopped(const Job *job);
  *         next call; copy it if it must outlive that.
  */
 const char *crush_signal_name(int sig);
+
+/** @brief Bare signal name without SIG prefix (kill -l, trap). */
+const char *crush_signal_name_bare(int sig);
 
 /**
  * @brief Parse a signal name or number, for `kill -TERM` and friends.

@@ -5,13 +5,18 @@
  * Including this one header pulls in every module, which is what the
  * .c files do. The modules can also be included individually; each
  * is self-contained and only depends on the headers named in its own
- * includes (util <- expand/complete, lexer <- parser <- exec), so
- * there are no circular dependencies:
+ * includes (lexer <- parser <- posix <- expand/exec), so there
+ * are no circular dependencies:
  *
  *     util.h      checked allocation, StrVec/StrBuf, small helpers
- *     lexer.h     line -> tokens (words kept raw, byte spans kept)
- *     parser.h    tokens -> AST (Command / Pipeline / List)
- *     expand.h    quotes, $VAR, $?, $$, ~, glob, alias substitution
+ *     lexer.h     program -> tokens (words kept raw, spans kept,
+ *                 here-doc bodies collected)
+ *     parser.h    tokens -> AST (Node tree: lists, pipelines,
+ *                 compound commands, function definitions)
+ *     posix.h     shell options, variable/positional/function/
+ *                 trap tables, break/continue/return unwinding
+ *     expand.h    quotes, $VAR, $(...), $((...)), ~, splitting,
+ *                 glob, alias substitution
  *     jobs.h      background job table, SIGCHLD reaping, no zombies
  *     builtins.h  builtin dispatch and the alias table
  *     config.h    config.json + startup.crush, the Config struct
@@ -22,7 +27,8 @@
  *     suggest.h   autosuggestion ghost text from history
  *     highlight.h syntax highlighting spans for the edited line
  *     editor.h    raw-mode line editor (arrows, history, Tab, ghost)
- *     exec.h      run_line / exec_pipeline / scripts, redirections
+ *     exec.h      run_line / exec_node / scripts, redirections,
+ *                 command-substitution capture
  *     repl.h      CLI (--help/--version/-c/script/--trace), REPL loop
  *     configurator.h  interactive personalisation manager (crush config)
  *
@@ -61,9 +67,9 @@
 
 #define CRUSH_NAME "crush"
 #define CRUSH_TAGLINE "C-based · Userland Shell"
-#define CRUSH_VERSION "0.1.2"
+#define CRUSH_VERSION "0.2.0"
 #define CRUSH_VERSION_MAJOR 0
-#define CRUSH_VERSION_MINOR 1
+#define CRUSH_VERSION_MINOR 2
 #define CRUSH_VERSION_PATCH 0
 
 /**
@@ -112,6 +118,13 @@ extern int g_exit_code;
  */
 extern int g_interactive;
 
+/** @brief 1 when invoked as `sh`/`-sh` (basename of argv[0]):
+ *        POSIX mode, no crush config/startup/history/greeting. */
+extern int g_invoked_as_sh;
+
+/** @brief 1 for a login shell (argv[0] starts with '-'). */
+extern int g_login_shell;
+
 /**
  * @brief The shell process's own pid; what `$$` expands to.
  *        Recorded at startup so subshell children still report the
@@ -136,6 +149,7 @@ extern volatile sig_atomic_t g_terminate_sig;
 #include "util.h"
 #include "lexer.h"
 #include "parser.h"
+#include "posix.h"
 #include "expand.h"
 #include "jobs.h"
 #include "builtins.h"

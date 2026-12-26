@@ -62,7 +62,8 @@ int config_no_config_env(void)
 
 static int config_disabled(void)
 {
-    return config_no_config_env();
+    /* Invoked as sh: no crush config at all. */
+    return g_invoked_as_sh || config_no_config_env();
 }
 
 const CrushTheme *crush_themes(int *count)
@@ -1062,7 +1063,8 @@ static void export_ls_colors(void)
 {
     if (!g_cfg.export_ls_colors || !config_colors_enabled())
         return;
-    const char *current = getenv("LS_COLORS");
+    const char *current = var_get("LS_COLORS");
+    if (!current) current = getenv("LS_COLORS");
     if (current && !(generated_ls_colors &&
                      strcmp(current, generated_ls_colors) == 0))
         return; /* the user's own LS_COLORS wins */
@@ -1114,7 +1116,7 @@ static void export_ls_colors(void)
         pdf, doc, doc, code, code, code, code, code, code, code,
         code);
     char *value = sb_steal(&b);
-    setenv("LS_COLORS", value, 1);
+    var_export("LS_COLORS", value);
     free(generated_ls_colors);
     generated_ls_colors = value;
 }
@@ -1140,12 +1142,12 @@ void config_load(void)
      * --trace flag is re-applied by crush_main() after this call. */
     g_trace = g_cfg.trace;
 
-    if (g_interactive)
+    if (g_interactive && isatty(STDIN_FILENO) && !g_invoked_as_sh)
         export_ls_colors();
 
     /* startup.crush: created/migrated and run, interactive only.
      * A legacy config.crush runs before it (see
      * config_run_startup() for the migrated-copy exception). */
-    if (g_interactive)
+    if (g_interactive && isatty(STDIN_FILENO) && !g_invoked_as_sh)
         config_run_startup();
 }

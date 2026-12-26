@@ -8,10 +8,16 @@
  *
  * Command line:
  *
- *     crush [--trace]                 interactive shell
- *     crush [--trace] -c 'command'    run one command string
- *     crush [--trace] script.crush [args...]
+ *     crush [--trace] [-e] [-u] [-x]  interactive shell
+ *     crush [--trace] [-eux] -c 'command' [name [args...]]
+ *     crush [--trace] [-eux] script.crush [args...]
  *     crush --help | --version
+ *
+ * The -e/-u/-x flags (combinable, as in `crush -eu script`) set
+ * the corresponding shell options (posix.h) before anything
+ * runs, so a script can also request them through its shebang
+ * line (`#!/usr/local/bin/crush -e`). Word splitting stays off
+ * unless the script itself runs `set -o wordsplit`.
  *
  * Interactive means stdin is a terminal and neither -c nor a script
  * was given; only then are startup.crush (created from the template
@@ -38,8 +44,15 @@
  */
 typedef struct {
     int trace;              /**< --trace: narrate fork/pipe/dup2/exec. */
+    int errexit;            /**< -e: set OPT_ERREXIT at startup. */
+    int nounset;            /**< -u: set OPT_NOUNSET at startup. */
+    int xtrace;             /**< -x: set OPT_XTRACE at startup. */
     int show_help;          /**< --help / -h was given. */
     int show_version;       /**< --version / -V was given. */
+    int interactive;        /**< -i: force interactive semantics. */
+    int login;              /**< -l: login shell. */
+    int read_stdin;         /**< -s: read commands from stdin,
+                                 remaining args are $1..$n. */
     const char *command;    /**< -c argument, or NULL. */
     const char *script_path; /**< Script file argument, or NULL. */
     char **script_argv;     /**< Arguments after the script path,
@@ -80,13 +93,29 @@ void print_version(FILE *out);
 /**
  * @brief Install the shell's signal dispositions.
  * @note SIGINT, SIGQUIT and SIGTSTP are ignored in the shell itself
- *       (children reset them to SIG_DFL in exec_pipeline()); the
- *       SIGCHLD handler only sets `g_child_died` so the main loop
- *       can jobs_reap() safely between lines — the mechanism that
- *       keeps background jobs from becoming zombies while still
- *       reporting their deaths promptly.
+ *       (children reset them to SIG_DFL in exec_node()); the
+ *       SIGCHLD handler sets `g_child_died` and notes the signal
+ *       for a possible CHLD trap (trap_note_signal(), posix.h), so
+ *       the main loop can jobs_reap() safely between lines — the
+ *       mechanism that keeps background jobs from becoming zombies
+ *       while still reporting their deaths promptly. Signals the
+ *       user has trapped (action or ignore) are left untouched, so
+ *       calling this again never overwrites a trap disposition;
+ *       the SIGCHLD reaper handler is always (re)installed, since
+ *       a CHLD trap runs in addition to reaping, not instead of it.
  */
 void shell_install_signals(void);
+
+/**
+ * @brief Restore the shell's own disposition for one signal.
+ * @param sig Signal whose trap was just reset (`trap - SIG`).
+ * @note The inverse of trap_set() for the signals the shell
+ *       handles itself: interactive SIGINT/SIGQUIT/SIGTSTP go back
+ *       to ignored, interactive SIGHUP/SIGTERM go back to the
+ *       graceful-terminate handler, everything else to SIG_DFL.
+ *       SIGCHLD is never touched (the job reaper owns it).
+ */
+void shell_restore_signal(int sig);
 
 /**
  * @brief Run the interactive read-eval-print loop until exit/EOF.
@@ -116,9 +145,15 @@ int run_command_string(const char *command);
  * @return Process exit code: 0/1 for --help/--version/usage
  *         outcomes, otherwise the REPL/script/-c status.
  * @note Owns the global-state lifecycle: initialises `g_shell_pid`,
- *       `g_interactive`, `g_trace`, config, signals, history and
- *       the editor, and tears them down (history_save(), frees)
- *       before returning.
+ *       `g_interactive`, `g_trace`, the variable table
+ *       (var_init_from_environ(), before config so startup.crush
+ *       sees imported variables), positional parameters
+ *       (pos_set() from the script/-c arguments), shell options
+ *       from -e/-u/-x, config, signals, history and the editor.
+ *       On every exit path it runs the EXIT trap exactly once
+ *       (trap_run_exit(), whose result may replace the status),
+ *       then tears down (history_save(), table frees) before
+ *       returning.
  */
 int crush_main(int argc, char **argv);
 
