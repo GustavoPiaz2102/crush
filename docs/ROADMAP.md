@@ -16,7 +16,7 @@ blocks. The comment at its definition says so.
 
 ## Current state
 
-Version **0.1.0**. A small interactive shell in C11 with no
+Version **0.1.2**. A small interactive shell in C11 with no
 dependencies beyond libc and libm — the line editor is crush's
 own, there is no readline. Its specialty is child-process
 control: jobs, `fg`/`bg`, reaping without zombies, and death
