@@ -49,14 +49,25 @@ echo "deb [signed-by=/usr/share/keyrings/crush.gpg] https://crush.servercontrol.
 sudo apt update && sudo apt install crush
 ```
 
-On Arch, there's a ready `PKGBUILD` in
-[packaging/aur/](packaging/aur/) (the AUR package is on its way):
+On Arch, add the pacman repository (x86_64), then install:
 
 ```sh
-git clone https://github.com/GustavoPiaz2102/crush.git
-cd crush/packaging/aur
-makepkg -si
+curl -fsSL https://crush.servercontrol.dev.br/arch/crush-pacman.gpg.key | sudo pacman-key --add -
+sudo pacman-key --lsign-key 8681F8A4F9F11DAEF8823350367E944761DCC1AF
 ```
+
+```ini
+# add to /etc/pacman.conf
+[crush]
+Server = https://crush.servercontrol.dev.br/arch/$arch
+```
+
+```sh
+sudo pacman -Sy crush
+```
+
+There's also a ready `PKGBUILD` in [packaging/aur/](packaging/aur/)
+for building it yourself with `makepkg -si`.
 
 Then just run it:
 
