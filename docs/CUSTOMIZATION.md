@@ -391,7 +391,10 @@ An unknown theme name warns and falls back to the default.
 
 - `editor.autosuggestions` — ghost text from history while you
   type (Right/End accepts it; Enter always runs only what you
-  typed). `editor.syntax_highlighting` — live colouring of the
+  typed). Matching is smart-case by default (see
+  `completion.case_insensitive` below): typing `GIT` suggests
+  `git status`, shown and accepted in the history entry's own
+  casing. `editor.syntax_highlighting` — live colouring of the
   line being edited. Both need a colour terminal.
 - `navigation.z` — `z words...` frecency jumps (`CRUSH_NO_Z`
   also disables; `prevd`/`nextd`/`dirh` are session history).
@@ -410,7 +413,7 @@ An unknown theme name warns and falls back to the default.
 "history":    { "file": "~/.local/share/crush/history",
                 "max_entries": 5000, "ignore_dups": true },
 "jobs":       { "report_deaths": true },
-"completion": { "enabled": true },
+"completion": { "enabled": true, "case_insensitive": true },
 "trace": false
 ```
 
@@ -424,6 +427,15 @@ An unknown theme name warns and falls back to the default.
   with exit status or killing signal and duration, before the next
   prompt. `false` means silence (jobs still show in `jobs`/`wait`).
 - `completion.enabled` — Tab completion in the line editor.
+- `completion.case_insensitive` — smart-case matching for Tab
+  completion and ghost autosuggestions (on by default; flat
+  alias `case_insensitive_completion`). `GIT` completes and
+  suggests `git`, `read` completes `README.md`, `$ho` completes
+  `$HOME`, `git STAT` completes `git status`. Exact-case
+  matches rank before case-insensitive ones, and the
+  candidate's own casing replaces what you typed. Names that
+  differ only by case (files, variables) are never merged.
+  `false` restores exact-case prefix matching everywhere.
 - `trace` — start with `--trace` diagnostics on (`set trace off`
   turns it off live; the `--trace` flag wins over the file).
 

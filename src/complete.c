@@ -32,6 +32,21 @@
  * as a builtin). Shell-special characters in file names are
  * backslash-escaped so an inserted candidate stays one word; the
  * icon/colour a candidate is displayed with never enters the line.
+ *
+ * Matching is smart-case when g_cfg.case_insensitive_completion
+ * is on (the default): every source above matches the typed
+ * prefix case-insensitively as well as exactly (GIT completes
+ * git, read completes README.md, $ho completes $HOME, git STAT
+ * completes git status), exact-case matches rank before
+ * case-insensitive-only ones, alphabetical within each tier, and
+ * the candidate's own casing replaces the typed prefix on
+ * insertion. Distinct names that differ only by case are never
+ * merged. Directory components resolve case-insensitively too
+ * (resolve_dir_part()). With the option off, matching is
+ * exact-case only.
+ * Context words are recognised case-insensitively too (GIT STAT,
+ * CD app), so the spec/directory contexts still apply; the typed
+ * command word itself is left as typed.
  */
 #include "crush.h"
 #include <ctype.h>
@@ -54,6 +69,9 @@ typedef struct {
     char *text;           /* owned candidate replacement */
     CompletionKind kind;
     char *desc;           /* owned description, or NULL */
+    int rank;             /* 0 = exact-case prefix match,
+                             1 = case-insensitive only; exact
+                             matches sort first (match_rank()) */
 } Cand;
 
 typedef struct {
@@ -62,7 +80,7 @@ typedef struct {
 } CandVec;
 
 static void cand_push(CandVec *v, char *text, CompletionKind kind,
-                      char *desc)
+                      char *desc, int rank)
 {
     if (v->len == v->cap) {
         v->cap = v->cap ? v->cap * 2 : 16;
@@ -71,18 +89,49 @@ static void cand_push(CandVec *v, char *text, CompletionKind kind,
     v->items[v->len].text = text;
     v->items[v->len].kind = kind;
     v->items[v->len].desc = desc;
+    v->items[v->len].rank = rank;
     v->len++;
 }
 
 static void cand_push_dup(CandVec *v, const char *text,
-                          CompletionKind kind, const char *desc)
+                          CompletionKind kind, const char *desc,
+                          int rank)
 {
-    cand_push(v, xstrdup(text), kind, desc ? xstrdup(desc) : NULL);
+    cand_push(v, xstrdup(text), kind, desc ? xstrdup(desc) : NULL,
+              rank);
 }
 
-static int cmp_cand(const void *a, const void *b)
+/**
+ * Rank a candidate name against the typed prefix: 0 for an
+ * exact-case prefix match, 1 for a case-insensitive-only match
+ * (when g_cfg.case_insensitive_completion is on), -1 for no
+ * match. Only strlen(typed) bytes of cand are examined, so an
+ * environment entry "NAME=value" can be ranked against "na"
+ * (callers still check the name is at least that long). Every
+ * completion source filters and ranks through here, so the
+ * exact-before-insensitive ordering is uniform.
+ */
+static int match_rank(const char *cand, const char *typed)
+{
+    int r = str_prefix_case_rank(cand, typed);
+    if (r == 2)
+        return 0;
+    if (r == 1 && g_cfg.case_insensitive_completion)
+        return 1;
+    return -1;
+}
+
+static int cmp_cand_text(const void *a, const void *b)
 {
     return strcmp(((const Cand *)a)->text, ((const Cand *)b)->text);
+}
+
+static int cmp_cand_ranked(const void *a, const void *b)
+{
+    const Cand *ca = a, *cb = b;
+    if (ca->rank != cb->rank)
+        return ca->rank < cb->rank ? -1 : 1;
+    return strcmp(ca->text, cb->text);
 }
 
 /* Stable-enough sort + dedup: qsort is not stable, so duplicates are
@@ -108,11 +157,18 @@ static int kind_priority(CompletionKind k)
 
 static void cand_sort_dedup(CandVec *v)
 {
+    /* Dedup on exact text first (names differing only by case are
+     * distinct candidates and both survive), then order by rank:
+     * exact-case matches before case-insensitive ones,
+     * alphabetical within each tier. Two sorts keep duplicates
+     * adjacent for the dedup pass even when their ranks differ. */
     if (v->len > 1)
-        qsort(v->items, (size_t)v->len, sizeof(Cand), cmp_cand);
+        qsort(v->items, (size_t)v->len, sizeof(Cand), cmp_cand_text);
     int w = 0;
     for (int r = 0; r < v->len; r++) {
         if (w > 0 && strcmp(v->items[w - 1].text, v->items[r].text) == 0) {
+            if (v->items[r].rank < v->items[w - 1].rank)
+                v->items[w - 1].rank = v->items[r].rank;
             /* Keep the better-priority kind/description. */
             if (kind_priority(v->items[r].kind) <
                 kind_priority(v->items[w - 1].kind)) {
@@ -130,6 +186,8 @@ static void cand_sort_dedup(CandVec *v)
         }
     }
     v->len = w;
+    if (v->len > 1)
+        qsort(v->items, (size_t)v->len, sizeof(Cand), cmp_cand_ranked);
 }
 
 static void cand_free(CandVec *v)
@@ -422,11 +480,12 @@ static const Spec signal_specs[] = {
 static void complete_specs(const Spec *specs, const char *word,
                            CandVec *out)
 {
-    size_t plen = strlen(word);
-    for (int i = 0; specs[i].name; i++)
-        if (strncmp(specs[i].name, word, plen) == 0)
+    for (int i = 0; specs[i].name; i++) {
+        int rank = match_rank(specs[i].name, word);
+        if (rank >= 0)
             cand_push_dup(out, specs[i].name, COMPLETION_SUBCOMMAND,
-                          specs[i].desc);
+                          specs[i].desc, rank);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -443,7 +502,8 @@ static void complete_variable(const char *prefix, int braced, int hash,
         if (!eq)
             continue;
         size_t nlen = (size_t)(eq - *e);
-        if (nlen >= plen && strncmp(*e, prefix, plen) == 0) {
+        int rank = nlen >= plen ? match_rank(*e, prefix) : -1;
+        if (rank >= 0) {
             StrBuf b = {0};
             if (hash)
                 sb_printf(&b, "${#%.*s}", (int)nlen, *e);
@@ -453,7 +513,8 @@ static void complete_variable(const char *prefix, int braced, int hash,
                 sb_printf(&b, "$%.*s", (int)nlen, *e);
             cand_push(out, sb_steal(&b), COMPLETION_VARIABLE,
                       xstrdup(hash ? "length of the variable"
-                                   : "environment variable"));
+                                   : "environment variable"),
+                      rank);
         }
     }
     if (!braced) {
@@ -464,11 +525,12 @@ static void complete_variable(const char *prefix, int braced, int hash,
             { NULL, NULL }
         };
         for (int i = 0; specials[i].name; i++) {
-            if (strncmp(specials[i].name, prefix, plen) == 0) {
+            int rank = match_rank(specials[i].name, prefix);
+            if (rank >= 0) {
                 StrBuf b = {0};
                 sb_printf(&b, "$%s", specials[i].name);
                 cand_push(out, sb_steal(&b), COMPLETION_VARIABLE,
-                          xstrdup(specials[i].desc));
+                          xstrdup(specials[i].desc), rank);
             }
         }
         int max_pos = (&g_script_argc && g_script_argc > 0)
@@ -477,11 +539,12 @@ static void complete_variable(const char *prefix, int braced, int hash,
             max_pos = 9;
         for (int i = 0; i <= max_pos; i++) {
             char digit[2] = { (char)('0' + i), '\0' };
-            if (strncmp(digit, prefix, plen) == 0) {
+            int rank = match_rank(digit, prefix);
+            if (rank >= 0) {
                 StrBuf b = {0};
                 sb_printf(&b, "$%s", digit);
                 cand_push(out, sb_steal(&b), COMPLETION_VARIABLE,
-                          xstrdup("positional parameter"));
+                          xstrdup("positional parameter"), rank);
             }
         }
     }
@@ -493,15 +556,16 @@ static void complete_variable(const char *prefix, int braced, int hash,
 
 static void complete_job(const char *word, CandVec *out)
 {
-    size_t plen = strlen(word);
     for (int i = 0; i < g_njobs; i++) {
         if (g_jobs[i].done)
             continue;
         char buf[32];
         snprintf(buf, sizeof(buf), "%%%d", g_jobs[i].id);
-        if (strncmp(buf, word, plen) == 0)
+        int rank = match_rank(buf, word);
+        if (rank >= 0)
             cand_push_dup(out, buf, COMPLETION_JOB,
-                          g_jobs[i].cmdline ? g_jobs[i].cmdline : "job");
+                          g_jobs[i].cmdline ? g_jobs[i].cmdline : "job",
+                          rank);
     }
 }
 
@@ -535,6 +599,212 @@ static char *expand_dir_tilde(const char *dir)
     return sb_steal(&b);
 }
 
+/** Offer the entries of one directory matching the typed final
+ *  component. display_dir is the directory part candidates are
+ *  prefixed with: as typed when it opened exactly, otherwise the
+ *  resolved directory's own casing. */
+static void complete_dir_entries(const char *list_dir,
+                                 const char *display_dir,
+                                 const char *base_plain, int dirs_only,
+                                 int exec_only, CandVec *out)
+{
+    DIR *d = opendir(list_dir);
+    if (!d)
+        return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            continue;
+        if (name[0] == '.' && base_plain[0] != '.')
+            continue; /* hidden only when the prefix asks */
+        /* Smart-case on the final component: "read" offers
+         * README.md in its own casing. */
+        int rank = match_rank(name, base_plain);
+        if (rank < 0)
+            continue;
+        char *full = path_join(list_dir, name);
+        struct stat st;
+        int is_dir = 0, is_exec = 0;
+        if (stat(full, &st) == 0) {
+            is_dir = S_ISDIR(st.st_mode);
+            is_exec = !is_dir && access(full, X_OK) == 0;
+        }
+        free(full);
+        if (dirs_only && !is_dir)
+            continue;
+        if (exec_only && !is_dir && !is_exec)
+            continue;
+        char *esc = escape_name(name);
+        StrBuf b = {0};
+        sb_puts(&b, display_dir);
+        sb_puts(&b, esc);
+        if (is_dir)
+            sb_putc(&b, '/');
+        free(esc);
+        CompletionKind kind = is_dir ? COMPLETION_DIRECTORY
+                              : exec_only ? COMPLETION_COMMAND
+                                          : COMPLETION_FILE;
+        cand_push(out, sb_steal(&b), kind,
+                  is_dir ? xstrdup("directory") : NULL, rank);
+    }
+    closedir(d);
+}
+
+/* A directory to list, and the prefix its candidates carry. */
+typedef struct {
+    char *fs;      /* owned path to open */
+    char *display; /* owned candidate prefix, ending in '/' or "" */
+} DirCand;
+
+static void dircand_push(DirCand **v, int *len, int *cap,
+                         char *fs, char *display)
+{
+    if (*len >= 128) { /* case variants cannot explode the list */
+        free(fs);
+        free(display);
+        return;
+    }
+    if (*len == *cap) {
+        *cap = *cap ? *cap * 2 : 8;
+        *v = xrealloc(*v, (size_t)*cap * sizeof(DirCand));
+    }
+    (*v)[*len].fs = fs;
+    (*v)[*len].display = display;
+    (*len)++;
+}
+
+static void dircand_free(DirCand *v, int len)
+{
+    for (int i = 0; i < len; i++) {
+        free(v[i].fs);
+        free(v[i].display);
+    }
+    free(v);
+}
+
+/**
+ * Resolve a typed directory part that did not open as-is,
+ * matching each component case-insensitively (SUB/ -> sub/, so
+ * "cat SUB/read" completes "sub/README.md"). An exact-case
+ * component wins over case variants in the same parent; when
+ * several directories differ only by case, all of them are
+ * listed and their candidates carry their own casing. Returns
+ * the number of directories to list (0 when any component has
+ * no match, or case-insensitive matching is off).
+ */
+static int resolve_dir_part(const char *dir_part, DirCand **out)
+{
+    *out = NULL;
+    if (!g_cfg.case_insensitive_completion || !*dir_part)
+        return 0;
+    char *trimmed = xstrndup(dir_part, strlen(dir_part) - 1);
+    DirCand *cur = NULL;
+    int ncur = 0, cap = 0;
+    const char *rest;
+    if (trimmed[0] == '~') {
+        const char *slash = strchr(trimmed, '/');
+        char *home_part = slash
+            ? xstrndup(trimmed, (size_t)(slash - trimmed))
+            : xstrdup(trimmed);
+        char *fs = expand_dir_tilde(home_part);
+        StrBuf disp = {0};
+        sb_puts(&disp, home_part);
+        sb_putc(&disp, '/');
+        free(home_part);
+        dircand_push(&cur, &ncur, &cap, fs, sb_steal(&disp));
+        rest = slash ? slash + 1 : "";
+    } else if (trimmed[0] == '/') {
+        dircand_push(&cur, &ncur, &cap, xstrdup("/"), xstrdup("/"));
+        rest = trimmed + 1;
+    } else {
+        dircand_push(&cur, &ncur, &cap, xstrdup("."), xstrdup(""));
+        rest = trimmed;
+    }
+    char *components = xstrdup(rest);
+    free(trimmed);
+    for (char *comp = components; *comp && ncur > 0;) {
+        char *slash = strchr(comp, '/');
+        if (slash)
+            *slash = '\0';
+        char *comp_plain = unescape(comp);
+        DirCand *next = NULL;
+        int nnext = 0, ncap = 0;
+        for (int i = 0; i < ncur; i++) {
+            if (strcmp(comp_plain, ".") == 0 ||
+                strcmp(comp_plain, "..") == 0 || !*comp_plain) {
+                StrBuf disp = {0};
+                sb_puts(&disp, cur[i].display);
+                sb_puts(&disp, comp);
+                sb_putc(&disp, '/');
+                dircand_push(&next, &nnext, &ncap,
+                             path_join(cur[i].fs,
+                                       *comp_plain ? comp_plain : "."),
+                             sb_steal(&disp));
+                continue;
+            }
+            DIR *d = opendir(cur[i].fs);
+            if (!d)
+                continue;
+            /* Collect this parent's matches, exact case first:
+             * if an exact component exists, variants are dropped. */
+            DirCand *found = NULL;
+            int nfound = 0, fcap = 0, have_exact = 0;
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                const char *name = ent->d_name;
+                if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                    continue;
+                if (strlen(name) != strlen(comp_plain))
+                    continue;
+                int rank = match_rank(name, comp_plain);
+                if (rank < 0)
+                    continue;
+                char *full = path_join(cur[i].fs, name);
+                struct stat st;
+                if (stat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                    free(full);
+                    continue;
+                }
+                if (rank == 0 && !have_exact) {
+                    dircand_free(found, nfound);
+                    found = NULL;
+                    nfound = 0;
+                    fcap = 0;
+                    have_exact = 1;
+                } else if (rank > 0 && have_exact) {
+                    free(full);
+                    continue;
+                }
+                char *esc = escape_name(name);
+                StrBuf disp = {0};
+                sb_puts(&disp, cur[i].display);
+                sb_puts(&disp, esc);
+                sb_putc(&disp, '/');
+                free(esc);
+                dircand_push(&found, &nfound, &fcap, full,
+                             sb_steal(&disp));
+            }
+            closedir(d);
+            for (int j = 0; j < nfound; j++)
+                dircand_push(&next, &nnext, &ncap, found[j].fs,
+                             found[j].display);
+            free(found);
+        }
+        free(comp_plain);
+        dircand_free(cur, ncur);
+        cur = next;
+        ncur = nnext;
+        cap = ncap;
+        if (!slash)
+            break;
+        comp = slash + 1;
+    }
+    free(components);
+    *out = cur;
+    return ncur;
+}
+
 static void complete_file(const char *word, int dirs_only,
                           int exec_only, CandVec *out)
 {
@@ -549,7 +819,6 @@ static void complete_file(const char *word, int dirs_only,
         base = word;
     }
     char *base_plain = unescape(base);
-    size_t blen = strlen(base_plain);
 
     char *list_dir;
     if (!*dir_part) {
@@ -560,43 +829,21 @@ static void complete_file(const char *word, int dirs_only,
         free(trimmed);
     }
 
-    DIR *d = opendir(list_dir);
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            const char *name = ent->d_name;
-            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
-                continue;
-            if (name[0] == '.' && base_plain[0] != '.')
-                continue; /* hidden only when the prefix asks */
-            if (strncmp(name, base_plain, blen) != 0)
-                continue;
-            char *full = path_join(list_dir, name);
-            struct stat st;
-            int is_dir = 0, is_exec = 0;
-            if (stat(full, &st) == 0) {
-                is_dir = S_ISDIR(st.st_mode);
-                is_exec = !is_dir && access(full, X_OK) == 0;
-            }
-            free(full);
-            if (dirs_only && !is_dir)
-                continue;
-            if (exec_only && !is_dir && !is_exec)
-                continue;
-            char *esc = escape_name(name);
-            StrBuf b = {0};
-            sb_puts(&b, dir_part);
-            sb_puts(&b, esc);
-            if (is_dir)
-                sb_putc(&b, '/');
-            free(esc);
-            CompletionKind kind = is_dir ? COMPLETION_DIRECTORY
-                                  : exec_only ? COMPLETION_COMMAND
-                                              : COMPLETION_FILE;
-            cand_push(out, sb_steal(&b), kind,
-                      is_dir ? xstrdup("directory") : NULL);
-        }
-        closedir(d);
+    DIR *probe = opendir(list_dir);
+    if (probe) {
+        /* The typed directory exists: list it as typed, and do
+         * not merge in case variants of it. */
+        closedir(probe);
+        complete_dir_entries(list_dir, dir_part, base_plain,
+                             dirs_only, exec_only, out);
+    } else {
+        DirCand *dirs = NULL;
+        int ndirs = resolve_dir_part(dir_part, &dirs);
+        for (int i = 0; i < ndirs; i++)
+            complete_dir_entries(dirs[i].fs, dirs[i].display,
+                                 base_plain, dirs_only, exec_only,
+                                 out);
+        dircand_free(dirs, ndirs);
     }
     free(dir_part);
     free(base_plain);
@@ -665,7 +912,15 @@ static void complete_known_dirs(const char *word, CandVec *out)
             continue; /* stale entry */
         const char *base = strrchr(p, '/');
         base = base ? base + 1 : p;
-        if (!*word || ci_starts_with(p, word) || ci_contains(base, word)) {
+        /* Exact-case path prefix / basename substring ranks
+         * first; case-insensitive matches follow when enabled. */
+        int rank = -1;
+        if (!*word || str_starts_with(p, word) || strstr(base, word))
+            rank = 0;
+        else if (g_cfg.case_insensitive_completion &&
+                 (ci_starts_with(p, word) || ci_contains(base, word)))
+            rank = 1;
+        if (rank >= 0) {
             StrBuf b = {0};
             char *esc = escape_name(p);
             sb_puts(&b, esc);
@@ -673,7 +928,7 @@ static void complete_known_dirs(const char *word, CandVec *out)
             if (b.len == 0 || b.buf[b.len - 1] != '/')
                 sb_putc(&b, '/');
             cand_push(out, sb_steal(&b), COMPLETION_DIRECTORY,
-                      xstrdup("known directory"));
+                      xstrdup("known directory"), rank);
         }
     }
     free(line);
@@ -748,8 +1003,11 @@ static void branches_under(const char *refs_dir, const char *prefix,
         struct stat st;
         if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
             branches_under(full, name.buf, word, out, depth + 1);
-        } else if (strncmp(name.buf, word, strlen(word)) == 0) {
-            cand_push_dup(out, name.buf, COMPLETION_SUBCOMMAND, "branch");
+        } else {
+            int rank = match_rank(name.buf, word);
+            if (rank >= 0)
+                cand_push_dup(out, name.buf, COMPLETION_SUBCOMMAND,
+                              "branch", rank);
         }
         sb_free(&name);
         free(full);
@@ -781,8 +1039,10 @@ static void complete_branches(const char *word, CandVec *out)
                 continue;
             char *name = ref + strlen("refs/heads/");
             name[strcspn(name, "\r\n")] = '\0';
-            if (strncmp(name, word, strlen(word)) == 0)
-                cand_push_dup(out, name, COMPLETION_SUBCOMMAND, "branch");
+            int rank = match_rank(name, word);
+            if (rank >= 0)
+                cand_push_dup(out, name, COMPLETION_SUBCOMMAND,
+                              "branch", rank);
         }
         free(line);
         fclose(f);
@@ -797,10 +1057,13 @@ static void complete_branches(const char *word, CandVec *out)
         if (fgets(line, sizeof(line), f)) {
             line[strcspn(line, "\r\n")] = '\0';
             const char *prefix = "ref: refs/heads/";
-            if (strncmp(line, prefix, strlen(prefix)) == 0 &&
-                strncmp(line + strlen(prefix), word, strlen(word)) == 0)
+            int rank = strncmp(line, prefix, strlen(prefix)) == 0
+                           ? match_rank(line + strlen(prefix), word)
+                           : -1;
+            if (rank >= 0)
                 cand_push_dup(out, line + strlen(prefix),
-                              COMPLETION_SUBCOMMAND, "current branch");
+                              COMPLETION_SUBCOMMAND, "current branch",
+                              rank);
         }
         fclose(f);
     }
@@ -813,35 +1076,42 @@ static void complete_branches(const char *word, CandVec *out)
 
 static void complete_command(const char *word, CandVec *out)
 {
-    size_t plen = strlen(word);
-    for (int i = 0; builtin_names[i]; i++)
+    for (int i = 0; builtin_names[i]; i++) {
+        int rank = match_rank(builtin_names[i], word);
         if (!(shell_option_get(OPT_POSIX) &&
-              is_crush_only_builtin(builtin_names[i])) &&
-            strncmp(builtin_names[i], word, plen) == 0)
+              is_crush_only_builtin(builtin_names[i])) && rank >= 0)
             cand_push_dup(out, builtin_names[i], COMPLETION_BUILTIN,
-                          builtin_description(builtin_names[i]));
+                          builtin_description(builtin_names[i]), rank);
+    }
     /* POSIX reserved words and the planned POSIX builtins. The
      * builtins are offered even before the core registers them
      * in builtin_names; once it does, dedup keeps one copy. */
-    for (int i = 0; keyword_specs[i].name; i++)
-        if (strncmp(keyword_specs[i].name, word, plen) == 0)
+    for (int i = 0; keyword_specs[i].name; i++) {
+        int rank = match_rank(keyword_specs[i].name, word);
+        if (rank >= 0)
             cand_push_dup(out, keyword_specs[i].name,
-                          COMPLETION_KEYWORD, keyword_specs[i].desc);
+                          COMPLETION_KEYWORD, keyword_specs[i].desc,
+                          rank);
+    }
     static const char *const planned_builtins[] = {
         "return", "break", "continue", "local", "trap", "eval",
         "exec", "shift", "getopts", "read", "readonly",
         "command", NULL
     };
-    for (int i = 0; planned_builtins[i]; i++)
-        if (strncmp(planned_builtins[i], word, plen) == 0)
+    for (int i = 0; planned_builtins[i]; i++) {
+        int rank = match_rank(planned_builtins[i], word);
+        if (rank >= 0)
             cand_push_dup(out, planned_builtins[i],
                           COMPLETION_BUILTIN,
-                          builtin_description(planned_builtins[i]));
+                          builtin_description(planned_builtins[i]),
+                          rank);
+    }
     for (Alias *a = g_aliases; a; a = a->next) {
-        if (strncmp(a->name, word, plen) == 0) {
+        int rank = match_rank(a->name, word);
+        if (rank >= 0) {
             StrBuf d = {0};
             sb_printf(&d, "alias for %s", a->value ? a->value : "");
-            cand_push_dup(out, a->name, COMPLETION_ALIAS, d.buf);
+            cand_push_dup(out, a->name, COMPLETION_ALIAS, d.buf, rank);
             sb_free(&d);
         }
     }
@@ -865,7 +1135,8 @@ static void complete_command(const char *word, CandVec *out)
         struct dirent *ent;
         while ((ent = readdir(d)) != NULL) {
             const char *name = ent->d_name;
-            if (strncmp(name, word, plen) != 0)
+            int rank = match_rank(name, word);
+            if (rank < 0)
                 continue;
             char *full = path_join(dir, name);
             struct stat st;
@@ -873,7 +1144,7 @@ static void complete_command(const char *word, CandVec *out)
                      access(full, X_OK) == 0;
             if (ok)
                 cand_push(out, escape_name(name), COMPLETION_COMMAND,
-                          xstrdup(full));
+                          xstrdup(full), rank);
             free(full);
         }
         closedir(d);
@@ -1005,10 +1276,25 @@ static void analyse_segment(const char *line, int word_start,
     }
 }
 
+/* Is a typed context word this command name? Smart-case like
+ * candidate matching, so GIT STAT and CD app still get their
+ * subcommand/directory contexts; the typed word is left as-is.
+ * (Syntax positions in analyse_segment stay exact-case: IF is
+ * not the `if` keyword, and -O is not -o.) */
+static int cmd_is(const char *cmd, const char *name)
+{
+    if (!cmd)
+        return 0;
+    if (strcmp(cmd, name) == 0)
+        return 1;
+    return g_cfg.case_insensitive_completion &&
+           strlen(cmd) == strlen(name) && ci_starts_with(cmd, name);
+}
+
 static int word_is(const Segment *seg, int idx, const char *s)
 {
     return idx >= 0 && idx < seg->words.len &&
-           strcmp(seg->words.items[idx], s) == 0;
+           cmd_is(seg->words.items[idx], s);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1112,10 +1398,11 @@ int complete_line(const char *line, int cursor, Completion *out)
                 if (!eq)
                     continue;
                 size_t nlen = (size_t)(eq - *e);
-                if (nlen >= plen && strncmp(*e, word, plen) == 0)
+                int rank = nlen >= plen ? match_rank(*e, word) : -1;
+                if (rank >= 0)
                     cand_push(&cands, xstrndup(*e, nlen),
                               COMPLETION_VARIABLE,
-                              xstrdup("variable (arithmetic)"));
+                              xstrdup("variable (arithmetic)"), rank);
             }
             free(word);
             return finish(out, &cands);
@@ -1125,7 +1412,8 @@ int complete_line(const char *line, int cursor, Completion *out)
     if (word[0] == '%') {
         complete_job(word, &cands);
     } else if (strcmp(word, "~") == 0) {
-        cand_push_dup(&cands, "~/", COMPLETION_DIRECTORY, "home directory");
+        cand_push_dup(&cands, "~/", COMPLETION_DIRECTORY,
+                      "home directory", 0);
     } else {
         Segment seg;
         analyse_segment(line, start, &seg);
@@ -1137,8 +1425,8 @@ int complete_line(const char *line, int cursor, Completion *out)
         const char *arg1 = arg_idx >= 2
                                ? seg.words.items[seg.command_idx + 1] : NULL;
 
-        if (cmd && (strcmp(cmd, "export") == 0 || strcmp(cmd, "unset") == 0 ||
-                    strcmp(cmd, "local") == 0) &&
+        if (cmd && (cmd_is(cmd, "export") || cmd_is(cmd, "unset") ||
+                    cmd_is(cmd, "local")) &&
             !strchr(word, '=') && !strchr(word, '/')) {
             size_t plen = strlen(word);
             for (char **e = environ; e && *e; e++) {
@@ -1146,30 +1434,31 @@ int complete_line(const char *line, int cursor, Completion *out)
                 if (!eq)
                     continue;
                 size_t nlen = (size_t)(eq - *e);
-                if (nlen >= plen && strncmp(*e, word, plen) == 0)
+                int rank = nlen >= plen ? match_rank(*e, word) : -1;
+                if (rank >= 0)
                     cand_push(&cands, xstrndup(*e, nlen),
                               COMPLETION_VARIABLE,
-                              xstrdup("environment variable"));
+                              xstrdup("environment variable"), rank);
             }
-        } else if (cmd && strcmp(cmd, "crush") == 0 && arg_idx == 1) {
+        } else if (cmd && cmd_is(cmd, "crush") && arg_idx == 1) {
             complete_specs(crush_specs, word, &cands);
-        } else if (cmd && strcmp(cmd, "git") == 0 && arg_idx == 1 &&
+        } else if (cmd && cmd_is(cmd, "git") && arg_idx == 1 &&
                    word[0] != '-') {
             complete_specs(git_specs, word, &cands);
-        } else if (cmd && strcmp(cmd, "git") == 0 && arg_idx >= 2 && arg1 &&
-                   (strcmp(arg1, "checkout") == 0 ||
-                    strcmp(arg1, "switch") == 0 ||
-                    strcmp(arg1, "merge") == 0 ||
-                    strcmp(arg1, "rebase") == 0 ||
-                    strcmp(arg1, "branch") == 0 ||
-                    strcmp(arg1, "log") == 0 ||
-                    strcmp(arg1, "show") == 0 ||
-                    strcmp(arg1, "diff") == 0) &&
+        } else if (cmd && cmd_is(cmd, "git") && arg_idx >= 2 && arg1 &&
+                   (cmd_is(arg1, "checkout") ||
+                    cmd_is(arg1, "switch") ||
+                    cmd_is(arg1, "merge") ||
+                    cmd_is(arg1, "rebase") ||
+                    cmd_is(arg1, "branch") ||
+                    cmd_is(arg1, "log") ||
+                    cmd_is(arg1, "show") ||
+                    cmd_is(arg1, "diff")) &&
                    word[0] != '-') {
             complete_branches(word, &cands);
             if (cands.len == 0)
                 complete_file(word, 0, 0, &cands);
-        } else if (cmd && strcmp(cmd, "kill") == 0 && word[0] != '%') {
+        } else if (cmd && cmd_is(cmd, "kill") && word[0] != '%') {
             if (word[0] == '-' || word[0] == '\0') {
                 complete_specs(signal_specs, word, &cands);
                 /* Signals are subcommand-flavoured; relabel kind so
@@ -1181,7 +1470,7 @@ int complete_line(const char *line, int cursor, Completion *out)
                 complete_job(word, &cands);
             if (cands.len == 0 && word[0] != '-')
                 complete_file(word, 0, 0, &cands);
-        } else if (cmd && strcmp(cmd, "set") == 0 && arg_idx == 1) {
+        } else if (cmd && cmd_is(cmd, "set") && arg_idx == 1) {
             /* crush's own `set pipefail on|off` spelling, plus
              * the POSIX flag and -o spellings. Descriptions say
              * what each option does, not just its name. */
@@ -1212,7 +1501,7 @@ int complete_line(const char *line, int cursor, Completion *out)
                 { NULL, NULL }
             };
             complete_specs(set_specs, word, &cands);
-        } else if (cmd && strcmp(cmd, "set") == 0 && arg_idx == 2 &&
+        } else if (cmd && cmd_is(cmd, "set") && arg_idx == 2 &&
                    arg1 && (strcmp(arg1, "-o") == 0 ||
                             strcmp(arg1, "+o") == 0)) {
             static const Spec set_option_names[] = {
@@ -1233,18 +1522,18 @@ int complete_line(const char *line, int cursor, Completion *out)
                 { NULL, NULL }
             };
             complete_specs(set_option_names, word, &cands);
-        } else if (cmd && strcmp(cmd, "set") == 0 && arg_idx == 2) {
+        } else if (cmd && cmd_is(cmd, "set") && arg_idx == 2) {
             static const Spec onoff[] = {
                 { "on", "enable" }, { "off", "disable" }, { NULL, NULL }
             };
             complete_specs(onoff, word, &cands);
-        } else if (cmd && strcmp(cmd, "trap") == 0 && arg_idx >= 2) {
+        } else if (cmd && cmd_is(cmd, "trap") && arg_idx >= 2) {
             /* trap 'cmd' SIGNAL... — the action (arg 1) is a
              * string and gets no completion; signals follow. */
             complete_specs(trap_specs, word, &cands);
             for (int i = 0; i < cands.len; i++)
                 cands.items[i].kind = COMPLETION_KEYWORD;
-        } else if (cmd && strcmp(cmd, "for") == 0 && arg_idx == 2) {
+        } else if (cmd && cmd_is(cmd, "for") && arg_idx == 2) {
             static const Spec for_specs[] = {
                 { "in", "for name in words; do ..." },
                 { "do", "for name; do ... (over \"$@\")" },
@@ -1253,7 +1542,7 @@ int complete_line(const char *line, int cursor, Completion *out)
             complete_specs(for_specs, word, &cands);
             for (int i = 0; i < cands.len; i++)
                 cands.items[i].kind = COMPLETION_KEYWORD;
-        } else if (cmd && strcmp(cmd, "case") == 0 && arg_idx == 2) {
+        } else if (cmd && cmd_is(cmd, "case") && arg_idx == 2) {
             static const Spec case_specs[] = {
                 { "in", "case word in pattern) ... ;; esac" },
                 { NULL, NULL }
@@ -1261,23 +1550,26 @@ int complete_line(const char *line, int cursor, Completion *out)
             complete_specs(case_specs, word, &cands);
             for (int i = 0; i < cands.len; i++)
                 cands.items[i].kind = COMPLETION_KEYWORD;
-        } else if (cmd && ((strcmp(cmd, "for") == 0 && arg_idx == 1) ||
-                           strcmp(cmd, "case") == 0 ||
-                           strcmp(cmd, "function") == 0 ||
-                           strcmp(cmd, "return") == 0 ||
-                           strcmp(cmd, "break") == 0 ||
-                           strcmp(cmd, "continue") == 0 ||
-                           strcmp(cmd, "shift") == 0 ||
-                           strcmp(cmd, "getopts") == 0 ||
-                           strcmp(cmd, "trap") == 0 ||
+        } else if (cmd && ((cmd_is(cmd, "for") && arg_idx == 1) ||
+                           cmd_is(cmd, "case") ||
+                           cmd_is(cmd, "function") ||
+                           cmd_is(cmd, "return") ||
+                           cmd_is(cmd, "break") ||
+                           cmd_is(cmd, "continue") ||
+                           cmd_is(cmd, "shift") ||
+                           cmd_is(cmd, "getopts") ||
+                           cmd_is(cmd, "trap") ||
                            strcmp(cmd, "fi") == 0 ||
                            strcmp(cmd, "done") == 0 ||
                            strcmp(cmd, "esac") == 0 ||
                            strcmp(cmd, "}") == 0)) {
             /* A name, a number, a pattern or nothing at all goes
-             * here — offering file names would only mislead. */
+             * here — offering file names would only mislead.
+             * Context words are recognised smart-case like the
+             * branches above (TRAP/FOR offer no files either);
+             * the syntax closers fi/done/esac/} stay exact-case. */
             (void)0;
-        } else if (cmd && strcmp(cmd, "history") == 0 && arg_idx == 1) {
+        } else if (cmd && cmd_is(cmd, "history") && arg_idx == 1) {
             static const Spec hist_specs[] = {
                 { "clear", "forget all history" }, { NULL, NULL }
             };

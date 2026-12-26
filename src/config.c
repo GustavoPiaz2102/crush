@@ -264,6 +264,7 @@ void config_defaults(void)
     g_cfg.history_ignore_dups = 1;
     g_cfg.report_deaths = 1;
     g_cfg.completion = 1;
+    g_cfg.case_insensitive_completion = 1;
     g_cfg.autosuggestions = 1;
     g_cfg.syntax_highlighting = 1;
     g_cfg.listing_icons = CRUSH_ICONS_AUTO;
@@ -664,6 +665,15 @@ static void load_json(const char *path)
     g_cfg.completion = json_scoped_bool(json, "completion", "enabled",
                                         json_bool(json, "enabled",
                                                   g_cfg.completion));
+    /* completion.case_insensitive, with the flat alias
+     * case_insensitive_completion; the scoped form wins when both
+     * are present, like terminal.integration above. */
+    g_cfg.case_insensitive_completion = json_bool(
+        json, "case_insensitive_completion",
+        g_cfg.case_insensitive_completion);
+    g_cfg.case_insensitive_completion = json_scoped_bool(
+        json, "completion", "case_insensitive",
+        g_cfg.case_insensitive_completion);
     g_cfg.autosuggestions = json_bool(json, "autosuggestions",
                                       g_cfg.autosuggestions);
     g_cfg.syntax_highlighting = json_bool(json, "syntax_highlighting",

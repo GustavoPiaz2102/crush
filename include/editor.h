@@ -27,20 +27,23 @@
  *    text as one edit; pasted newlines do not accept the line
  *
  * Autosuggestions (suggest.h): while editing the current line
- * (not browsing history, not a `> ` continuation), the ghost-text
- * suffix from suggest_ghost_text() is drawn after the buffer in
- * g_cfg.color_ghost. It is display only — never part of the
- * buffer, its length or the cursor maths — and is recomputed
- * after every edit. Right arrow and End accept the whole
- * suggestion as one insertion, cursor to the new end, but only
- * when a ghost is actually showing (cursor already at the end);
- * otherwise they move as usual. Ctrl-E mirrors End and Ctrl-F
- * mirrors Right, including acceptance. Ctrl/Alt-Right keep their
- * word-move meaning and never partially accept. Enter runs the
- * typed line only, Tab completes the typed line only, and any
- * other key simply edits and recomputes. No ghost is shown when
- * g_cfg.autosuggestions is off, stdout is not a terminal, or
- * colours are disabled (config_colors_enabled()).
+ * (not browsing history, not a `> ` continuation), the suggested
+ * history entry from suggest_ghost_line() is drawn with its
+ * suffix after the cursor in g_cfg.color_ghost. It is display
+ * only — never part of the buffer, its length or the cursor
+ * maths — and is recomputed after every edit. Matching is
+ * smart-case when g_cfg.case_insensitive_completion is on:
+ * typing `GIT` shows `git` plus the ghost suffix, in the entry's
+ * own casing, and acceptance installs that casing for the whole
+ * line. Right arrow and End accept the whole suggestion, cursor
+ * to the new end, but only when a ghost is actually showing
+ * (cursor already at the end); otherwise they move as usual.
+ * Ctrl-E mirrors End and Ctrl-F mirrors Right, including
+ * acceptance; Alt-Right/Alt-F accept one word of the suggestion.
+ * Enter runs the typed line only, Tab completes the typed line
+ * only, and any other key simply edits and recomputes. No ghost
+ * is shown when g_cfg.autosuggestions is off, stdout is not a
+ * terminal, or colours are disabled (config_colors_enabled()).
  *
  * Syntax highlighting (highlight.h): when g_cfg.syntax_highlighting
  * is on, stdout is a terminal and colours are enabled, each

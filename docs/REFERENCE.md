@@ -248,7 +248,13 @@ aliases and `$PATH` executables in first position (also after
 `if`/`then`/`do` and inside `$(...)`), directories only after
 `cd`, `$variables`, `%jobs`, `trap` signal names, `set` options,
 files elsewhere — with a selectable candidate menu (icons,
-colours, descriptions) on a second Tab.
+colours, descriptions) on a second Tab. Suggestion and
+completion matching is smart-case by default: `GIT` suggests
+and completes `git`, `read` completes `README.md`, `$ho`
+completes `$HOME`; exact-case matches rank first, and the
+candidate's own casing replaces what you typed. Turn it off
+with `"completion": { "case_insensitive": false }` in
+config.json.
 Multiline continuation, bracketed paste, wrap-safe redraw and
 wide-glyph-aware cursor movement included.
 

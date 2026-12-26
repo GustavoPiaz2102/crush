@@ -81,8 +81,9 @@
     "report_deaths": true
   },
   "completion": {
-    "_completion_note": "Tab completion for commands, paths, variables and jobs, with a selectable menu.",
-    "enabled": true
+    "_completion_note": "Tab completion for commands, paths, variables and jobs, with a selectable menu. case_insensitive is smart-case matching for completion and ghost autosuggestions: GIT completes git, read completes README.md, exact-case matches rank first. Set it false for exact-case matching only.",
+    "enabled": true,
+    "case_insensitive": true
   },
   "_trace_note": "true starts crush with --trace diagnostics on.",
   "trace": false

@@ -25,8 +25,10 @@ manager here, an autosuggestion plugin there, a prompt theme, an
 `ls` replacement… crush ships the good stuff **built in**, in one
 dependency-free C11 binary.
 
-- 💗 **Ghost autosuggestions** from your history — `→` accepts
-- 🎨 **Syntax highlighting** and a contextual completion menu as you type
+- 💗 **Ghost autosuggestions** from your history — `→` accepts,
+  smart-case: typing `GIT` suggests `git status`
+- 🎨 **Syntax highlighting** and a contextual, case-insensitive
+  completion menu as you type (`read` completes `README.md`)
 - 📂 **Pretty `ls`** — icons and colours per file type, folders first
 - 💼 **Real job control** — `fg`/`bg`, Ctrl-Z, no zombies, honest death reports
 - 🧭 **`z` jumping**, Ctrl-R fuzzy history, did-you-mean for typos
