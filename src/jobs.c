@@ -403,6 +403,34 @@ void jobs_reap(int report) {
         if (g_jobs[i].done && g_meta[i].reported) job_remove_at(i);
 }
 
+/* Interruptible waits (the `wait` builtin only): a trapped signal
+ * arriving mid-wait ends the wait with 128 + signal instead of
+ * being retried past. See jobs_wait_set_interruptible(). */
+static int wait_interruptible = 0;
+static int wait_interrupted_sig = 0;
+
+void jobs_wait_set_interruptible(int on) {
+    wait_interruptible = on;
+    if (on)
+        wait_interrupted_sig = 0;
+}
+
+int jobs_wait_interrupted(void) {
+    int sig = wait_interrupted_sig;
+    wait_interrupted_sig = 0;
+    return sig;
+}
+
+/* The trapped signal that should end this wait, or 0. Checked
+ * before blocking (the signal may have arrived just before the
+ * wait started, when no waitpid() was there to interrupt) and
+ * after EINTR. */
+static int wait_trap_signal(void) {
+    if (!wait_interruptible)
+        return 0;
+    return trap_pending_action_signal();
+}
+
 int crush_wait_pid_raw(pid_t pid, int *raw_out, int *stop_sig) {
     if (stop_sig) *stop_sig = 0;
     if (raw_out) *raw_out = -1;
@@ -421,10 +449,25 @@ int crush_wait_pid_raw(pid_t pid, int *raw_out, int *stop_sig) {
             if (raw_out) *raw_out = r->raw_status;
             return 128 + sig;
         }
+        int trap_sig = wait_trap_signal();
+        if (trap_sig) {
+            wait_interrupted_sig = trap_sig;
+            return 128 + trap_sig;
+        }
         int st = 0;
         pid_t got = waitpid(-1, &st, WUNTRACED | WCONTINUED);
         if (got < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                /* A trapped signal's handler has no SA_RESTART,
+                 * so it lands here; foreground waits retry and
+                 * run the action after the command finishes. */
+                trap_sig = wait_trap_signal();
+                if (trap_sig) {
+                    wait_interrupted_sig = trap_sig;
+                    return 128 + trap_sig;
+                }
+                continue;
+            }
             /* ECHILD: not our child, or already consumed. Never
              * loop forever and never decode an unset status. */
             return 1;
@@ -452,6 +495,8 @@ static int wait_job_idx(int idx) {
                 target = g_meta[idx].pids[k];
         if (!target) return g_jobs[idx].status;  /* cannot happen */
         crush_wait_pid(target, NULL);
+        if (wait_interrupted_sig)
+            return 128 + wait_interrupted_sig; /* job stays put */
         /* Safeguard: if the pid vanished without a record (ECHILD),
          * mark it done instead of spinning. */
         int progressed = 0;
@@ -598,6 +643,8 @@ int jobs_wait_all(void) {
     for (int i = 0; i < g_njobs; i++) {
         if (g_jobs[i].done || g_meta[i].stopped) continue;
         wait_job_idx(i);
+        if (wait_interrupted_sig)
+            return 128 + wait_interrupted_sig;
     }
     jobs_remove_done();
     return 0;

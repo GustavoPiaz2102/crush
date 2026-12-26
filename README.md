@@ -31,6 +31,8 @@ dependency-free C11 binary.
 - 💼 **Real job control** — `fg`/`bg`, Ctrl-Z, no zombies, honest death reports
 - 🧭 **`z` jumping**, Ctrl-R fuzzy history, did-you-mean for typos
 - 🛠 **`crush config`** — a fisher-style TUI to make it yours, live preview included
+- 🐚 **Real POSIX `sh`** — `if`/`for`/`while`/`case`, functions, `$(...)`,
+  `$((...))`, here-docs, `trap`, `set -euo pipefail`: your scripts run
 
 ## Install
 
@@ -118,21 +120,33 @@ crush --help               # everything else
 ```
 
 Pipelines, `&&`/`||`/`;`/`&`, ordered redirections, expansion,
-globbing, aliases and abbreviations all work the way you'd expect.
-The complete reference lives in [docs/REFERENCE.md](docs/REFERENCE.md).
+globbing, aliases and abbreviations all work the way you'd expect —
+and so does the full POSIX language:
+
+```sh
+for f in *.txt; do
+    if grep -q crush "$f"; then echo "found a crush in $f <3"; fi
+done
+```
+
+The complete reference lives in [docs/REFERENCE.md](docs/REFERENCE.md);
+what changed in 0.2.0 is in [docs/RELEASE-0.2.0.md](docs/RELEASE-0.2.0.md).
 
 ## Honest limitations
 
-crush is young and deliberately scoped: no control flow
-(`if`/`while`/`for`), functions, `$(...)` substitution, arithmetic
-or here-docs yet. The backlog is public and prioritised in
-[docs/ROADMAP.md](docs/ROADMAP.md) and [docs/IDEAS.md](docs/IDEAS.md).
+crush is young and deliberately scoped. It speaks POSIX `sh`,
+not bash: no arrays, `[[ ]]`, `select`, process substitution or
+brace expansion, and no word splitting after expansion by
+default (by design — `$var` stays one word; `set -o wordsplit`
+opts in). The backlog is public and
+prioritised in [docs/ROADMAP.md](docs/ROADMAP.md) and
+[docs/IDEAS.md](docs/IDEAS.md).
 
 ## Development
 
 ```sh
 make            # build (-Wall -Wextra, zero warnings)
-make test       # 277 golden tests + 162 PTY tests
+make test       # 463 golden tests + 162 PTY tests (464 entries)
 make debug      # AddressSanitizer + UBSan build
 ```
 

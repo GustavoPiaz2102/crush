@@ -314,7 +314,7 @@ run_crush -c 'help'
 expect_out_contains "help lists the builtins" "builtins:"
 expect_out_contains "help mentions jobs and wait" "wait"
 run_crush -c 'crush'
-expect_out_contains "crush builtin prints the version" "crush 0."
+expect_out_contains "crush builtin prints the version" "crush 0.2.0"
 expect_c "set trace reports and toggles" 0 "trace off
 trace on
 trace off" 'set trace; set trace on; set trace; set trace off; set trace'
@@ -1069,6 +1069,552 @@ expect_out_contains "bare name that is a command runs the command" \
 rmdir "$WORK/zzfake"
 run_env XDG_DATA_HOME="$TMP/data" -- -c 'z; pwd'
 expect_out_contains "z alone goes home" "$FAKE_HOME"
+
+# ------------------------------------------------------------------ #
+echo "# POSIX: command substitution and arithmetic"
+# ------------------------------------------------------------------ #
+expect_c "command substitution \$(...) and backticks" 0 "inner bt" \
+    'echo $(echo inner) `echo bt`'
+expect_c "nested command substitution" 0 "deep" \
+    'echo $(echo $(echo deep))'
+expect_c "quoted substitution keeps newlines" 0 "a
+b" 'echo "$(echo a; echo b)"'
+expect_c "substitution strips trailing newlines" 0 "[a]" \
+    'x=$(printf "a\n\n\n"); echo "[$x]"'
+expect_c "substitution status reaches the assignment" 0 "rc=3" \
+    'x=$(exit 3); echo rc=$?'
+expect_c "substitution of a compound command" 0 "1
+2
+3" 'echo $(for i in 1 2 3; do echo $i; done)'
+expect_c "substitution stderr is not captured" 0 "x=[]" \
+    'x=$(echo hi >&2); echo "x=[$x]"'
+run_crush -c 'x=$(echo hi >&2); echo done'
+expect_err_contains "substitution stderr reaches the terminal" "hi"
+expect_c "arithmetic precedence and parentheses" 0 "7 9 1" \
+    'echo $((1 + 2 * 3)) $(( (1 + 2) * 3 )) $((10 % 3))'
+expect_c "arithmetic comparison, shift, bitwise, not" 0 "1 16 -1 0 1" \
+    'echo $((2 > 1)) $((1 << 4)) $((~0)) $((!5)) $((5 > 3 && 2 < 4))'
+expect_c "arithmetic bare variables and assignment ops" 0 "7 7 7 8 9" \
+    'a=5; echo $((a += 2)) $a $((a++)) $a $((++a))'
+expect_c "arithmetic compound assignments" 0 "7 14 2 0 8 8 13 26 6" \
+    'a=10; echo $((a-=3)) $((a*=2)) $((a/=7)) $((a%=1)) $((a|=8)) $((a&=12)) $((a^=5)) $((a<<=1)) $((a>>=2))'
+expect_c "arithmetic ternary" 0 "10 20" \
+    'a=5; echo $((a > 3 ? 10 : 20)) $((a < 3 ? 10 : 20))'
+expect_c "arithmetic octal and hex constants" 0 "8 16 24" \
+    'echo $((010)) $((0x10)) $((010 + 0x10))'
+expect_c "arithmetic division by zero is an error, shell survives" 0 \
+    "rc=1" 'echo $((1 / 0)); echo rc=$?'
+run_crush -c 'echo $((1 / 0))'
+expect_err_contains "division by zero message" "division by zero"
+expect_c "arithmetic syntax error status" 0 "rc=1" \
+    'echo $((1 + )); echo rc=$?'
+expect_c "arithmetic inside substitution and vice versa" 0 "42" \
+    'echo $(( $(echo 40) + 2 ))'
+
+# ------------------------------------------------------------------ #
+echo "# POSIX: parameter expansion"
+# ------------------------------------------------------------------ #
+expect_c "strip shortest/longest prefix and suffix" 0 "rld ld wor wor" \
+    'x=world; echo ${x#wo} ${x##*r} ${x%ld} ${x%%l*}'
+expect_c "strip with glob patterns" 0 "abc  abcab ab" \
+    'x=abcabc; echo ${x#a*c} ${x##a*c} ${x%c} ${x%%c*}'
+expect_c "\${#VAR} length, \${#@} count, \${#1}" 0 "5 2 2" \
+    'x=hello; set -- aa bb; echo ${#x} ${#@} ${#1}'
+expect_c "\${VAR:?msg} on a set variable, \${VAR:+alt}" 0 "set yes end" \
+    'x=set; echo ${x:?} ${x:+yes} ${UNSET_XYZ:+no}end'
+expect_c "\${VAR?msg} treats empty as set" 0 "
+rc=0" \
+    'x=; echo ${x?empty-is-set}; echo rc=$?'
+run_crush -c 'echo ${UNSET_XYZ:?need it}; echo never'
+expect_rc "\${VAR:?msg} exits a non-interactive shell" 1
+expect_err_contains "\${VAR:?msg} message" "UNSET_XYZ: need it"
+case "$OUT" in
+    *never*) not_ok "\${VAR:?msg} stops later commands" "stdout [$OUT]" ;;
+    *) ok "\${VAR:?msg} stops later commands" ;;
+esac
+expect_c "pattern substitution (bash extension)" 0 \
+    "heLlo heLLo Hello hellO" \
+    'x=hello; echo ${x/l/L} ${x//l/L} ${x/#h/H} ${x/%o/O}'
+expect_c "substring and case modification (bash extensions)" 0 \
+    "ell lo HELLO Hello" \
+    'x=hello; echo ${x:1:3} ${x: -2} ${x^^} ${x^}'
+expect_c "positional parameters beyond 9 need braces" 0 "j a0" \
+    'set -- a b c d e f g h i j k; echo ${10} $10'
+expect_c "set -- replaces positional parameters" 0 "3 b
+2 b" 'set -- a b c; echo "$# $2"; shift; echo "$# $1"'
+expect_c "\$* joins with the first IFS character" 0 "a:b" \
+    'IFS=:; set -- a b; echo "$*"'
+expect_c "quoted \$@ keeps words, quoted \$* joins" 0 "[a b]
+[c]
+[a b c]" 'set -- "a b" c; printf "[%s]\n" "$@"; printf "[%s]\n" "$*"'
+
+# ------------------------------------------------------------------ #
+echo "# POSIX: control flow"
+# ------------------------------------------------------------------ #
+expect_c "if/elif/else" 0 "elif" \
+    'if false; then echo if; elif true; then echo elif; else echo else; fi'
+expect_c "if with no branch taken has status 0" 0 "rc=0" \
+    'if false; then echo x; fi; echo rc=$?'
+expect_c "reserved words are plain arguments" 0 "if then fi for do done" \
+    'echo if then fi for do done'
+expect_c "for over a word list" 0 "1
+2
+3" 'for i in 1 2 3; do echo $i; done'
+expect_c "for over positional parameters" 0 "arg:x
+arg:y" 'for i; do echo arg:$i; done' name x y
+expect_c "for with an empty list runs zero times" 0 "rc=0" \
+    'for i in; do echo never; done; echo rc=$?'
+expect_c "while loop" 0 "3" \
+    'i=0; while [ $i -lt 3 ]; do i=$((i + 1)); done; echo $i'
+expect_c "until loop" 0 "3" \
+    'i=0; until [ $i -ge 3 ]; do i=$((i + 1)); done; echo $i'
+expect_c "while/until that never run have status 0" 0 "rc=0
+rc=0" 'while false; do echo never; done; echo rc=$?; until true; do echo never; done; echo rc=$?'
+expect_c "break and continue" 0 "1
+3
+1" 'for i in 1 2 3; do [ $i = 2 ] && continue; echo $i; done; for i in 1 2 3; do [ $i = 2 ] && break; echo $i; done'
+expect_c "break 2 leaves both loops" 0 "1a
+outer-done" 'for i in 1 2 3; do for j in a b c; do [ $j = b ] && break 2; echo "$i$j"; done; echo inner-done; done; echo outer-done'
+expect_c "case with glob and alternation patterns" 0 "A
+xy
+star" 'case abc in a*) echo A;; b) echo B;; *) echo star;; esac; case x in (x|y) echo xy;; esac; case z in a) echo a;; *) echo star;; esac'
+expect_c "case quoted pattern is literal, class pattern globs" 0 \
+    "literal
+class" 'case "a*" in "a*") echo literal;; a*) echo glob;; esac; case abc in [a-z]*) echo class;; esac'
+expect_c "case with no arms and empty subject" 0 "empty
+rc=0" 'case "" in "") echo empty;; *) echo other;; esac; case x in esac; echo rc=$?'
+expect_c "case ;& fallthrough (bash extension)" 0 "a
+fall" 'case a in a) echo a ;& b) echo fall;; esac'
+expect_c "case ;;& retest (bash extension)" 0 "b
+star" 'case b in a) echo a;;& b) echo b;;& *) echo star;; esac'
+expect_c "! negates a pipeline" 0 "rc=1
+rc=0
+rc=1" '! true; echo rc=$?; ! false; echo rc=$?; ! echo hi | grep -q hi; echo rc=$?'
+expect_c "! in an if condition" 0 "neg-cond" \
+    'if ! false; then echo neg-cond; fi'
+expect_c "group in the current shell" 0 "grouped
+x=2" '{ echo grouped; x=2; }; echo x=$x'
+expect_c "group with redirection" 0 "a
+b" '{ echo a; echo b; } > group.txt; cat group.txt'
+expect_c "group piped" 0 "A
+B" '{ echo a; echo b; } | tr a-z A-Z'
+expect_c "subshell isolates variables and cwd" 0 "sub2
+main1
+$WORK" 'x=1; (x=2; echo sub$x); echo main$x; (cd sub); pwd'
+expect_c "compound commands in pipelines" 0 "cond
+then
+sub" 'if echo cond; then echo then; fi | cat; (echo sub) | cat'
+run_crush -c 'if true; echo missing-then; fi'
+expect_rc "if without then is a syntax error" 2
+run_crush -c 'case x in x) echo x;;'
+expect_rc "unterminated case is a syntax error" 2
+expect_err_contains "unterminated case names the construct" "case"
+
+# ------------------------------------------------------------------ #
+echo "# POSIX: functions, local, shift, return"
+# ------------------------------------------------------------------ #
+expect_c "function definition and call with parameters" 0 \
+    "f:a 2 a b" 'f() { echo "f:$1 $# $@"; }; f a b'
+expect_c "function return status" 0 "rc=3" \
+    'f() { return 3; }; f; echo rc=$?'
+expect_c "return without an argument keeps the last status" 0 "rc=1" \
+    'f() { return; }; false; f; echo rc=$?'
+expect_c "local shadows and restores" 0 "inner
+rc=0 x=outer" 'f() { local x=inner; echo $x; }; x=outer; f; echo rc=$? x=$x'
+expect_c "local without a value starts empty" 0 "x=[]
+x=set
+x=outer" 'f() { local x; echo "x=[$x]"; x=set; echo "x=$x"; }; x=outer; f; echo x=$x'
+expect_c "local is dynamically scoped" 0 "g sees x=dynamic
+x=global" 'f() { echo "g sees x=$x"; }; g() { local x=dynamic; f; }; x=global; g; echo x=$x'
+expect_c "shift in a function" 0 "b 2" \
+    'f() { shift; echo "$1 $#"; }; f a b c'
+expect_c "shift past the end fails and changes nothing" 0 \
+    "rc=1 first=a" 'f() { shift 5; echo rc=$? first=$1; }; f a b'
+expect_c "function recursion" 0 "120" \
+    'fact() { if [ $1 -le 1 ]; then echo 1; else echo $(( $1 * $(fact $(($1 - 1))) )); fi; }; fact 5'
+expect_c "function with a subshell body" 0 "subshell-fn
+x=outer" 'x=outer; f() ( x=inner; echo subshell-fn ); f; echo x=$x'
+expect_c "function keyword (bash extension)" 0 "func-kw" \
+    'function g { echo func-kw; }; g'
+expect_c "definition redirections apply on every call" 0 "fn" \
+    'f() { echo fn; } > fnredir.txt; f; f; cat fnredir.txt'
+expect_c "prefix assignments before a function stay in effect" 0 \
+    "A=inner
+A=inner" 'f() { echo "A=$A"; }; A=inner f; echo A=$A'
+expect_c "function overrides a builtin, command bypasses it" 0 \
+    "fn-echo hi
+hi" 'echo() { printf "fn-echo %s\n" "$1"; }; echo hi; command echo hi'
+expect_c "type reports a function" 0 "f2 is a function" \
+    'f2() { echo hi; }; type f2 | head -1'
+expect_c "unset -f removes a function" 0 "rc=127" \
+    'f() { echo hi; }; unset -f f; f 2>/dev/null; echo rc=$?'
+expect_c "return outside a function is an error" 0 "rc=1" \
+    'return 5 2>/dev/null; echo rc=$?'
+expect_c "break outside a loop is an error" 0 "rc=1" \
+    'break 2>/dev/null; echo rc=$?'
+expect_c "local outside a function is an error" 0 "rc=1" \
+    'local x=1 2>/dev/null; echo rc=$?'
+
+# ------------------------------------------------------------------ #
+echo "# POSIX: here-documents"
+# ------------------------------------------------------------------ #
+expect_c "here-doc expands the body" 0 "hello world" \
+    'x=world; cat <<HD
+hello $x
+HD'
+expect_c "quoted here-doc delimiter is literal" 0 'literal $x' \
+    "cat <<'HD'
+literal \$x
+HD"
+expect_c "here-doc <<- strips leading tabs" 0 "tabbed" \
+    'cat <<-HD
+		tabbed
+	HD'
+expect_c "multiple here-docs on one line, in order" 0 "first
+second" 'cat <<A; cat <<B
+first
+A
+second
+B'
+expect_c "here-doc in a function sees call-time values" 0 "in-fn hello
+in-fn world" 'f() { cat <<HD
+in-fn $1
+HD
+}; f hello; f world'
+expect_c "here-doc in a loop re-expands each iteration" 0 "iter 1
+iter 2" 'for i in 1 2; do cat <<HD
+iter $i
+HD
+done'
+expect_c "here-doc inside command substitution" 0 "cmdsub heredoc" \
+    'x=$(cat <<HD
+cmdsub heredoc
+HD
+); echo "$x"'
+expect_c "here-doc with redirection to a file" 0 "body" \
+    'cat <<HD > hd.txt
+body
+HD
+cat hd.txt'
+expect_c "while read loop fed by a here-doc" 0 "L:first
+L:second" 'while read -r l; do echo "L:$l"; done <<HD
+first
+second
+HD'
+expect_c "here-string (bash extension)" 0 "here string" \
+    'cat <<< "here string"'
+
+# ------------------------------------------------------------------ #
+echo "# POSIX: trap, set options"
+# ------------------------------------------------------------------ #
+expect_c "trap EXIT runs at shell exit" 0 "body
+bye" 'trap "echo bye" EXIT; echo body'
+expect_c "trap EXIT does not run in a subshell" 0 "sub
+main
+exit-trap" 'trap "echo exit-trap" EXIT; (echo sub); echo main'
+expect_c "trap on a signal runs at the next command boundary" 0 \
+    "usr1
+after" 'trap "echo usr1" USR1; kill -USR1 $$; echo after'
+expect_c "ignored trap stays ignored in a subshell" 0 "sub-alive
+main-alive" 'trap "" USR1; (kill -USR1 $$; echo sub-alive); kill -USR1 $$; echo main-alive'
+expect_c "trap lists and resets" 0 "trap -- 'echo x' EXIT
+reset-done" 'trap "echo x" EXIT; trap; trap - EXIT; trap; echo reset-done'
+run_crush -c 'trap "echo chld" CHLD; sleep 0.05 & wait; echo done'
+expect_out_contains "trap CHLD runs when a child dies" "chld"
+expect_out_contains "trap CHLD does not eat the wait" "done"
+run_crush -c 'trap "echo trapped" USR1; sleep 1 & p=$!; (sleep 0.2; kill -USR1 $$) & wait $p; echo wait_rc=$?; wait $p; echo wait2_rc=$?'
+expect_out_contains "wait returns 128+signal on a trapped signal" \
+    "wait_rc=138"
+expect_out_contains "the job is still waitable afterwards" "wait2_rc=0"
+expect_out_contains "the trap action ran" "trapped"
+expect_c "set -e exits on failure" 1 "" 'set -e; false; echo never'
+expect_c "set -e spares tested failures" 0 "alive
+alive2
+alive3" 'set -e; false || true; echo alive; if false; then :; fi; echo alive2; ! false; echo alive3'
+expect_c "set -e with pipefail" 1 "alive" \
+    'set -e; false | true; echo alive; set -o pipefail; false | true; echo never'
+expect_c "set -e inside a function" 1 "" \
+    'set -e; f() { false; echo in-f; }; f; echo after'
+run_crush -c 'set -u; echo $NOPE_XYZ; echo never'
+expect_rc "set -u exits a non-interactive shell" 1
+expect_err_contains "set -u message" "NOPE_XYZ: parameter not set"
+case "$OUT" in
+    *never*) not_ok "set -u stops later commands" "stdout [$OUT]" ;;
+    *) ok "set -u stops later commands" ;;
+esac
+expect_c "set -u in a subshell only exits the subshell" 0 "main rc=1" \
+    '(set -u; echo $NOPE_XYZ 2>/dev/null; echo sub-never); echo main rc=$?'
+expect_c "set -u allows defaults and set-but-empty" 0 "fallback []" \
+    'set -u; x=; echo ${NOPE_XYZ:-fallback} [$x]'
+run_crush -c 'set -x; echo traced; set +x; echo quiet'
+expect_out_contains "set -x keeps stdout clean" "traced"
+expect_err_contains "set -x traces to stderr" "+ echo traced"
+expect_err_contains "set +x traces itself, then stops" "+ set +x"
+case "$ERR" in
+    *"echo quiet"*) not_ok "set +x stops tracing" "stderr [$ERR]" ;;
+    *) ok "set +x stops tracing" ;;
+esac
+expect_c "set -o lists options" 0 "errexit         off
+nounset         off
+xtrace          off" 'set -o | head -3'
+expect_c "\$- reflects set options" 0 "eu
+Cfa
+[]" 'set -eu; echo $-; set +eu -Cfa; echo $-; set +Cfa; echo "[$-]"'
+expect_c "set -a exports assignments, set +a stops" 0 "X=exported
+done" 'set -a; X=exported; env | grep ^X=; set +a; Y=notexp; env | grep ^Y=; echo done'
+expect_c "set -f disables globbing" 0 "*.txt" \
+    'set -f; echo *.txt; set +f'
+expect_c "set -C refuses to overwrite, >| overrides" 0 "rc=1
+rc2=0
+y" 'echo x > nc.txt; set -C; echo y > nc.txt 2>/dev/null; echo rc=$?; echo y >| nc.txt; echo rc2=$?; cat nc.txt'
+expect_c "wordsplit off by default, on with set -o wordsplit" 0 \
+    "[a]
+[b]
+[c]
+[a b  c]" 'x="a b  c"; set -o wordsplit; printf "[%s]\n" $x; set +o wordsplit; printf "[%s]\n" $x'
+expect_c "wordsplit splits unquoted \$@, never quoted" 0 "[a]
+[b]
+[c]
+[a b]
+[c]" 'set -o wordsplit; set -- "a b" c; printf "[%s]\n" $@; printf "[%s]\n" "$@"'
+expect_c "wordsplit affects for lists" 0 "[a]
+[b]
+[a b]" 'x="a b"; set -o wordsplit; for i in $x; do echo "[$i]"; done; set +o wordsplit; for i in $x; do echo "[$i]"; done'
+run_crush -eu -c 'echo cli-flags; echo $-'
+expect_out_contains "crush -eu sets options from the command line" "eu"
+
+# ------------------------------------------------------------------ #
+echo "# POSIX: eval, exec, getopts, read, test, readonly, command"
+# ------------------------------------------------------------------ #
+expect_c "eval runs a string in the current shell" 0 "evaluated
+5" 'eval "echo evaluated"; x="a=5"; eval $x; echo $a'
+expect_c "eval with no arguments succeeds" 0 "rc=0" 'eval; echo rc=$?'
+expect_c "exec replaces the shell" 0 "replaced" \
+    'exec echo replaced; echo never'
+expect_c "exec with only redirections rewires the shell" 0 \
+    "via-exec" 'exec 3>&1 > execredir.txt; echo via-exec; exec >&3 3>&-; cat execredir.txt'
+run_crush -c 'exec no_such_cmd_xyz; echo never'
+expect_rc "exec of a missing command exits 127" 127
+case "$OUT" in
+    *never*) not_ok "failed exec does not fall through" "stdout [$OUT]" ;;
+    *) ok "failed exec does not fall through" ;;
+esac
+expect_c "getopts loop in a function" 0 "a:
+b:val
+rest:x y
+b:v2
+rest:z" 'f() { local OPTIND=1; while getopts "ab:" o; do echo "$o:$OPTARG"; done; shift $((OPTIND - 1)); echo "rest:$*"; }; f -a -b val x y; f -b v2 z'
+run_crush -c 'getopts "a" o -z; echo "o=$o"'
+expect_out_contains "getopts reports an unknown option as ?" "o=?"
+expect_err_contains "getopts diagnoses the unknown option" \
+    "illegal option"
+expect_c "getopts silent mode sets OPTARG" 0 "o=? arg=z" \
+    'getopts ":a" o -z; echo "o=$o arg=$OPTARG"'
+expect_c "read splits into variables, last keeps the rest" 0 \
+    "one|two three" 'read a b <<HD
+one two three
+HD
+echo "$a|$b"'
+expect_c "read -r keeps backslashes, IFS= keeps spaces" 0 '[a\b c]' \
+    'printf "a\\\\b c\n" | { IFS= read -r x; echo "[$x]"; }'
+expect_c "read at EOF without a newline still assigns, status 1" 0 \
+    "rc=1 x=[no-newline]" \
+    'printf "no-newline" | { read x; echo "rc=$? x=[$x]"; }'
+expect_c "read from an empty file fails" 0 "rc=1" \
+    'read x < /dev/null; echo rc=$?'
+run_crush -c 'read -p "prompt: " x <<HD
+value
+HD
+echo x=$x'
+expect_out_contains "read -p reads the value" "x=value"
+expect_err_contains "read -p prompts on stderr" "prompt: "
+expect_c "test and [ ] basics" 0 "eq
+ne
+gt
+dir
+nonempty
+exists
+notfile" '[ abc = abc ] && echo eq; [ abc != abd ] && echo ne; [ 5 -gt 3 ] && echo gt; [ -d sub ] && echo dir; [ -n x ] && echo nonempty; test -e a.txt && echo exists; [ ! -f sub ] && echo notfile'
+expect_c "test -a and -o" 0 "and
+or" '[ a = a -a b = b ] && echo and; [ a = b -o b = b ] && echo or'
+expect_c "test statuses" 0 "rc=1
+rc2=0
+rc3=1
+rc4=0" '[ 1 -eq 2 ]; echo rc=$?; [ -z "" ]; echo rc2=$?; test; echo rc3=$?; [ x ]; echo rc4=$?'
+expect_c "readonly assignment is fatal non-interactively" 2 "" \
+    'readonly R=1; R=2; echo never'
+expect_c "readonly and export listings" 0 "readonly R='1'
+export E='2'" 'readonly R=1; readonly; export E=2; export | grep ^export.E'
+run_crush -c 'command -v echo; command -v zzfake'
+expect_out_contains "command -v finds builtins" "echo"
+expect_out_contains "command -v finds PATH commands" "bin/zzfake"
+expect_c "command -v of an unknown name fails" 0 "rc=1" \
+    'command -v no_such_xyz; echo rc=$?'
+expect_c "umask reports and sets" 0 "0022
+0077" 'umask 022; umask; umask 077; umask; umask 022'
+expect_c "help lists the POSIX builtins and language" 0 "help-ok" \
+    'help > help.txt; grep -q trap help.txt && grep -q "if/for/while/case" help.txt && echo help-ok'
+
+# ------------------------------------------------------------------ #
+echo "# POSIX: redirections (dynamic fd, <>, close)"
+# ------------------------------------------------------------------ #
+run_crush -c 'x=2; echo to-err >&$x; echo to-out'
+expect_out_contains ">&\$x with x=2 leaves stdout alone" "to-out"
+expect_err_contains ">&\$x with x=2 dups onto stderr" "to-err"
+expect_c ">&\$x with a file name sends both streams there" 0 \
+    "out
+err
+after" 'x=bothdyn.txt; /bin/sh -c "echo out; echo err >&2" >&$x; cat bothdyn.txt; echo after'
+expect_c "2>&\$x dups stderr onto the named fd" 0 "err-line
+rc=1" 'x=1; echo err-line 2>&$x; x=file; echo hi 2>&$x 2>/dev/null; echo rc=$?'
+expect_c ">&\$x with x=- closes stdout" 0 "rc=1" \
+    'x=-; echo hi >&$x 2>/dev/null; echo rc=$?'
+expect_c "<&\$x dups stdin" 0 "alpha" \
+    'x=0; cat <&$x < a.txt'
+expect_c "<> opens read-write" 0 "data" \
+    'exec 3<> rw.txt; echo data >&3; exec 3>&-; cat rw.txt'
+expect_c "exec fd dup and close" 0 "to3
+done" 'exec 3>&1; echo to3 >&3; exec 3>&-; echo done'
+expect_c ">&- closes stdout for one command" 0 "rc=1
+alive" 'echo hi >&- 2>/dev/null; echo rc=$?; echo alive'
+rm -f "$WORK/group.txt" "$WORK/fnredir.txt" "$WORK/hd.txt" \
+      "$WORK/nc.txt" "$WORK/execredir.txt" "$WORK/help.txt" \
+      "$WORK/bothdyn.txt" "$WORK/rw.txt"
+
+# ------------------------------------------------------------------ #
+echo "# POSIX: adversarial review regressions"
+# ------------------------------------------------------------------ #
+expect_c "case pattern from an unquoted expansion is a pattern" 0 \
+    "match
+quoted-lit
+no" 'p="a*"; case abc in $p) echo match;; *) echo no;; esac; case "a*" in "$p") echo quoted-lit;; *) echo quoted-no;; esac; case abc in $(echo "b*")) echo sub-match;; *) echo no;; esac'
+expect_c "parameter strip pattern from an expansion is a pattern" 0 \
+    "bc bc abc" 'p="a*"; x=abc; echo ${x#$p} "${x#$p}" ${x#"$p"}'
+expect_c "wordsplit unquoted expansion is pathname-expanded" 0 \
+    "a.txt b.txt
+[ab].txt" 'set -o wordsplit; x="[ab].txt"; echo $x; echo "$x"'
+expect_c "EXIT trap set in a subshell runs when it ends" 0 \
+    "body
+inner
+after" '(trap "echo inner" EXIT; echo body); echo after'
+expect_c "EXIT trap set in a command substitution runs" 0 \
+    "x=body
+inner" 'x=$(trap "echo inner" EXIT; echo body); echo "x=$x"'
+expect_c "EXIT trap set in a pipeline stage runs" 0 \
+    "body
+inner
+after" '{ trap "echo inner" EXIT; echo body; } | cat; echo after'
+expect_c "EXIT trap set in a background job runs" 0 \
+    "bg-body
+bg-trap
+after" '{ trap "echo bg-trap" EXIT; echo bg-body; } & wait; echo after'
+expect_c "subshell EXIT trap exit replaces the subshell status" 0 \
+    "st=9" '(trap "exit 9" EXIT; exit 5); echo st=$?'
+expect_c "getopts silent missing argument reports colon" 0 \
+    "o=: arg=b" 'set -- -b; getopts ":ab:" o; echo "o=$o arg=$OPTARG"'
+expect_c "kill with an invalid signal kills nothing" 0 \
+    "alive rc=1" 'kill -Z $$ 2>/dev/null; echo "alive rc=$?"'
+expect_c "kill -l converts names and exit statuses" 0 \
+    "15
+SIGINT" 'kill -l TERM; kill -l 130'
+run_crush -c 'kill -l BADSIGXYZ; echo rc=$?'
+expect_out_contains "kill -l of a bad name fails" "rc=1"
+expect_c "break in a function does not break the caller loop" 0 \
+    "f-after
+loop-1
+f-after
+loop-2" 'f() { break 2>/dev/null; echo f-after; }; for i in 1 2; do f; echo loop-$i; done'
+expect_c "continue in a function does not skip the caller loop" 0 \
+    "after-1
+after-2" 'f() { continue 2>/dev/null; }; for i in 1 2; do f; echo after-$i; done'
+expect_c "command -v and type report shell keywords" 0 \
+    "if
+if is a shell keyword
+keyword" 'command -v if; type if; type -t if'
+expect_c "hash resolves, lists and forgets" 0 \
+    "$WORK/bin/zzfake
+rc=0
+bad=1" 'hash zzfake; hash; hash -r; hash; echo rc=$?; hash no_such_xyz 2>/dev/null; echo bad=$?'
+expect_c "ulimit reports and sets the open-files limit" 0 \
+    "1024" 'ulimit -n 1024; ulimit -n'
+run_crush -c 'ulimit -a'
+expect_out_contains "ulimit -a lists limits" "open files"
+run_crush -c 'times'
+expect_out_contains "times reports cpu time" "0m"
+expect_c "background job notice stays off script stdout" 0 \
+    "done
+x=[done]" 'sleep 0.05 & wait; echo done; x=$(sleep 0.05 & wait; echo done); echo "x=[$x]"'
+expect_c "dollar-bang is unset before any background job" 0 \
+    "[unset]" 'echo "[${!-unset}]"'
+expect_c "set -n reads but does not execute" 0 \
+    "" 'set -n; echo never; false'
+expect_c "set -b -h -m -v are accepted and shown in dollar-dash" 0 \
+    "bhmv
+[]" 'set -bmhv; echo $-; set +bmhv; echo "[$-]"'
+run_crush -n -c 'echo never'
+expect_rc "crush -n -c exits 0 without running" 0
+if [ -z "$OUT" ]; then
+    ok "crush -n -c prints nothing"
+else
+    not_ok "crush -n -c prints nothing" "stdout [$OUT]"
+fi
+run_crush +x -c 'echo plus-x-ok'
+expect_out_contains "crush +x cluster is accepted" "plus-x-ok"
+printf 'echo one\nset -v\necho two\n' > "$WORK/verbose.sh"
+run_crush "$WORK/verbose.sh"
+expect_out_contains "set -v script still runs" "two"
+expect_err_contains "set -v echoes later input lines" "echo two"
+printf 'echo before\nif true; then\n' > "$WORK/syntax.sh"
+run_crush -n "$WORK/syntax.sh"
+expect_rc "crush -n reports a syntax error with status 2" 2
+OUT=$(printf 'echo stdin:$1\n' | "$CRUSH_BIN" -s hello)
+if [ "$OUT" = "stdin:hello" ]; then
+    ok "crush -s reads commands from stdin with arguments"
+else
+    not_ok "crush -s reads commands from stdin with arguments" \
+        "stdout [$OUT]"
+fi
+# Installer-style script: set -eu, trap cleanup, case on uname,
+# command -v, here-doc config, die/log functions, getopts-free
+# argument parsing. Output must match a POSIX sh run.
+cat > "$WORK/installer.sh" <<'INSTALLER'
+#!/bin/sh
+set -eu
+TMPD=$(mktemp -d)
+cleanup() { rm -rf "$TMPD"; echo "cleanup done"; }
+trap cleanup EXIT
+log() { printf '[install] %s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+PREFIX=/usr/local
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --prefix=*) PREFIX=${1#--prefix=} ;;
+        -v) log "verbose" ;;
+        *) die "unknown argument: $1" ;;
+    esac
+    shift
+done
+case "$(uname -s)" in
+    Linux|Darwin) OS=$(uname -s) ;;
+    *) die "unsupported OS" ;;
+esac
+command -v cat >/dev/null 2>&1 || die "cat missing"
+mkdir -p "$TMPD/etc"
+cat > "$TMPD/etc/app.conf" <<EOF
+prefix=$PREFIX
+os=$OS
+EOF
+cat "$TMPD/etc/app.conf"
+hash -r
+log "done"
+INSTALLER
+run_crush "$WORK/installer.sh" --prefix=/opt/app -v
+expect_rc "installer-style script exits 0" 0
+expect_out_contains "installer-style script writes its config" \
+    "prefix=/opt/app"
+expect_out_contains "installer-style script cleans up via trap" \
+    "cleanup done"
+rm -f "$WORK/verbose.sh" "$WORK/syntax.sh" "$WORK/installer.sh"
 
 # ------------------------------------------------------------------ #
 echo "# PTY autocomplete and interactive behaviour"

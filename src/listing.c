@@ -824,6 +824,8 @@ char *listing_format_candidate(const char *candidate,
         { "\uf155", "$", "$", "yellow" };
     static const StyleRow job_row =
         { "\uf111", "\u25cf", "o", "magenta" };
+    static const StyleRow keyword_row =
+        { "\uf121", "\u25c6", "#", "bold blue" };
     const StyleRow *fixed = NULL;
     switch (kind) {
     case COMPLETION_BUILTIN: fixed = &builtin_row; break;
@@ -832,6 +834,7 @@ char *listing_format_candidate(const char *candidate,
     case COMPLETION_SUBCOMMAND: fixed = &subcommand_row; break;
     case COMPLETION_VARIABLE: fixed = &variable_row; break;
     case COMPLETION_JOB: fixed = &job_row; break;
+    case COMPLETION_KEYWORD: fixed = &keyword_row; break;
     default: break;
     }
     if (fixed) {

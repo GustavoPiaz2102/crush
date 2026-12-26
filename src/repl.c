@@ -2,10 +2,10 @@
  * @file repl.c
  * @brief CLI parsing, signals, REPL loop, -c mode (see repl.h).
  *
- * Positional parameters: the script path (or the name after a -c
- * command) is $0, the remaining arguments are $1..$n, $# is their
- * count and $@/$* join them. They are exposed to the expander via
- * the globals below (declared in expand.h).
+ * Positional parameters live in posix.c (pos_set/pos_push);
+ * crush_main() seeds them from the script/-c arguments: the
+ * script path (or the name after a -c command) is $0 and the
+ * remaining arguments are $1..$n.
  */
 #include "crush.h"
 #include "configurator.h"
@@ -15,10 +15,6 @@
 /* Terminal integration + greeting are declared in prompt.h;
  * their toggles live in g_cfg (config.c). */
 
-/* $0 / $1..$n / $#: borrowed from argv, set by crush_parse_args(). */
-char *g_script_name = NULL;       /**< $0: script path or -c name. */
-char **g_script_argv = NULL;      /**< $1..$n, borrowed from argv. */
-int g_script_argc = 0;            /**< $#: number of positional args. */
 
 /* ------------------------------------------------------------------ */
 /* Help / version                                                      */
@@ -32,10 +28,10 @@ void print_version(FILE *out)
 static void print_usage(FILE *out)
 {
     fprintf(out,
-        "Usage: %s [--trace] [--no-config]\n"
+        "Usage: %s [--trace] [--no-config] [-euxnv]\n"
         "       %s config\n"
-        "       %s [--trace] -c 'command' [name [args...]]\n"
-        "       %s [--trace] script.crush [args...]\n"
+        "       %s [--trace] [-euxnv] -c 'command' [name [args...]]\n"
+        "       %s [--trace] [-euxnv] script.crush [args...]\n"
         "       %s --help | --version\n",
         CRUSH_NAME, CRUSH_NAME, CRUSH_NAME, CRUSH_NAME, CRUSH_NAME);
 }
@@ -55,6 +51,10 @@ void print_help(FILE *out)
         "Options:\n"
         "  -c 'command'   run one command string, then exit with its status;\n"
         "                 the next argument becomes $0, the rest $1..$n\n"
+        "  -e -u -x       errexit / nounset / xtrace, as in `set -e` etc.;\n"
+        "                 combinable, also -C -f -a -b -m -n -v,\n"
+        "                 -o name, -s (read stdin) and +x-style\n"
+        "                 clusters to turn an option off\n"
         "  --trace        narrate fork/pipe/dup2/execvp on stderr\n"
         "  --no-config    ignore config.json and startup.crush\n"
         "  -h, --help     show this help\n"
@@ -80,9 +80,6 @@ void print_help(FILE *out)
 int crush_parse_args(int argc, char **argv, CrushOptions *out)
 {
     memset(out, 0, sizeof(*out));
-    g_script_name = argc > 0 ? argv[0] : (char *)CRUSH_NAME;
-    g_script_argv = NULL;
-    g_script_argc = 0;
 
     int i = 1;
     for (; i < argc; i++) {
@@ -93,43 +90,142 @@ int crush_parse_args(int argc, char **argv, CrushOptions *out)
         }
         if (strcmp(arg, "--trace") == 0) {
             out->trace = 1;
-        } else if (strcmp(arg, "--no-config") == 0) {
+            continue;
+        }
+        if (strcmp(arg, "--no-config") == 0) {
             setenv("CRUSH_NO_CONFIG", "1", 1);
-        } else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            continue;
+        }
+        if (strcmp(arg, "--help") == 0) {
             out->show_help = 1;
-        } else if (strcmp(arg, "--version") == 0 || strcmp(arg, "-V") == 0) {
+            continue;
+        }
+        if (strcmp(arg, "--version") == 0) {
             out->show_version = 1;
-        } else if (strcmp(arg, "-c") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "crush: -c requires a command argument\n");
+            continue;
+        }
+        if ((arg[0] == '-' || arg[0] == '+') && arg[1] != '\0' &&
+            strcmp(arg, "-") != 0) {
+            /* Short-option cluster: -e -u -x -C -f -a -b -m
+             * -n -v, -o name, -c command, -s, -h, -V;
+             * combinable as in -eu, -ec. A '+' cluster turns
+             * options off, as in `sh +x script`. */
+            int on = arg[0] == '-';
+            int bad = 0;
+            int consumed_next = 0;
+            for (const char *p = arg + 1; *p && !bad; p++) {
+                switch (*p) {
+                case 'e': out->errexit = on; break;
+                case 'u': out->nounset = on; break;
+                case 'x': out->xtrace = on; break;
+                case 'C':
+                    shell_option_set(OPT_NOCLOBBER, on);
+                    break;
+                case 'f':
+                    shell_option_set(OPT_NOGLOB, on);
+                    break;
+                case 'a':
+                    shell_option_set(OPT_ALLEXPORT, on);
+                    break;
+                case 'b':
+                    shell_option_set(OPT_NOTIFY, on);
+                    break;
+                case 'm':
+                    shell_option_set(OPT_MONITOR, on);
+                    break;
+                case 'n':
+                    shell_option_set(OPT_NOEXEC, on);
+                    break;
+                case 'v':
+                    shell_option_set(OPT_VERBOSE, on);
+                    break;
+                case 's':
+                    if (on) out->read_stdin = 1;
+                    break;
+                case 'h':
+                    if (on) out->show_help = 1;
+                    else shell_option_set(OPT_HASHALL, 0);
+                    break;
+                case 'V': out->show_version = 1; break;
+                case 'o': {
+                    const char *name = p[1] ? p + 1 : NULL;
+                    if (!name && i + 1 < argc) {
+                        name = argv[i + 1];
+                        consumed_next = 1;
+                    }
+                    ShellOption opt;
+                    if (!name ||
+                        shell_option_from_name(name, &opt) < 0) {
+                        fprintf(stderr,
+                                "crush: unknown option '%s'\n",
+                                name ? name : "-o");
+                        bad = 1;
+                    } else {
+                        shell_option_set(opt, on);
+                    }
+                    p += strlen(p) - 1;
+                    break;
+                }
+                case 'c': {
+                    /* The command is the rest of this argument
+                     * or the next argument. */
+                    const char *command = p[1] ? p + 1 : NULL;
+                    int cmd_index = i;
+                    if (!command) {
+                        if (i + 1 >= argc) {
+                            fprintf(stderr, "crush: -c requires "
+                                            "a command argument\n");
+                            print_usage(stderr);
+                            return -1;
+                        }
+                        command = argv[i + 1];
+                        cmd_index = i + 1;
+                        consumed_next = 1;
+                    }
+                    out->command = command;
+                    /* POSIX: first argument after the command
+                     * is $0, the rest are $1..$n. script_argv
+                     * points just past $0, so crush_main()
+                     * recovers $0 as script_argv[-1]. */
+                    if (cmd_index + 1 < argc) {
+                        out->script_argv = &argv[cmd_index + 2];
+                        out->script_argc =
+                            argc - (cmd_index + 2);
+                    }
+                    i = argc; /* everything else is positional */
+                    p += strlen(p) - 1;
+                    break;
+                }
+                default:
+                    fprintf(stderr, "crush: unknown option '-%c'\n",
+                            *p);
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad) {
                 print_usage(stderr);
                 return -1;
             }
-            out->command = argv[++i];
-            /* POSIX: first argument after the command is $0. */
-            if (i + 1 < argc) {
-                g_script_name = argv[i + 1];
-                out->script_argv = &argv[i + 2];
-                out->script_argc = argc - (i + 2);
+            if (out->command)
+                break;
+            if (out->read_stdin) {
+                out->script_argv = &argv[i + 1];
+                out->script_argc = argc - (i + 1);
+                i = argc;
+                break;
             }
-            break;
-        } else if (arg[0] == '-' && arg[1] != '\0') {
-            fprintf(stderr, "crush: unknown option '%s'\n", arg);
-            print_usage(stderr);
-            return -1;
-        } else {
-            break; /* script path */
+            i += consumed_next;
+            continue;
         }
+        break; /* script path (or "-" for stdin) */
     }
 
-    if (!out->command && i < argc) {
+    if (!out->command && !out->read_stdin && i < argc) {
         out->script_path = argv[i];
         out->script_argv = &argv[i + 1];
         out->script_argc = argc - (i + 1);
-        g_script_name = (char *)out->script_path;
     }
-    g_script_argv = out->script_argv;
-    g_script_argc = out->script_argc;
     return 0;
 }
 
@@ -139,8 +235,10 @@ int crush_parse_args(int argc, char **argv, CrushOptions *out)
 
 static void on_sigchld(int sig)
 {
-    (void)sig;
     g_child_died = 1; /* the loop does the real work: jobs_reap() */
+    /* A CHLD trap, if any, runs at the next command boundary in
+     * addition to reaping; noting it here is async-signal-safe. */
+    trap_note_signal(sig);
 }
 
 /* g_terminate_sig (crush.h) is set by the handler below. */
@@ -150,17 +248,48 @@ static void on_terminate(int sig)
     g_terminate_sig = sig;
 }
 
+/* 1 when the user has a trap (action or ignore) on this signal:
+ * its disposition is theirs, and installing the shell's defaults
+ * must not overwrite it. */
+static int signal_is_trapped(int sig)
+{
+    const Trap *trap = trap_get(sig);
+    return trap && trap->state != TRAP_DEFAULT;
+}
+
+void shell_restore_signal(int sig)
+{
+    if (sig == SIGCHLD)
+        return; /* the job reaper owns SIGCHLD */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (g_interactive &&
+        (sig == SIGINT || sig == SIGQUIT || sig == SIGTSTP))
+        sa.sa_handler = SIG_IGN;
+    else if (g_interactive && (sig == SIGHUP || sig == SIGTERM))
+        sa.sa_handler = on_terminate; /* graceful exit, history saved */
+    else
+        sa.sa_handler = SIG_DFL;
+    sigaction(sig, &sa, NULL);
+}
+
 void shell_install_signals(void)
 {
+    /* The shell itself must survive Ctrl-C/Ctrl-\/Ctrl-Z, in
+     * scripts too; children reset these to SIG_DFL in
+     * exec_pipeline(). A signal the user has trapped keeps the
+     * trap's disposition instead. (trap - SIG is different: it
+     * restores the default, via shell_restore_signal().) */
     struct sigaction ign;
     memset(&ign, 0, sizeof(ign));
     ign.sa_handler = SIG_IGN;
     sigemptyset(&ign.sa_mask);
-    /* The shell itself must survive Ctrl-C/Ctrl-\/Ctrl-Z; children
-     * reset these to SIG_DFL in exec_pipeline(). */
-    sigaction(SIGINT, &ign, NULL);
-    sigaction(SIGQUIT, &ign, NULL);
-    sigaction(SIGTSTP, &ign, NULL);
+    static const int ignored[] = { SIGINT, SIGQUIT, SIGTSTP };
+    for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++)
+        if (!signal_is_trapped(ignored[i]))
+            sigaction(ignored[i], &ign, NULL);
 
     struct sigaction chld;
     memset(&chld, 0, sizeof(chld));
@@ -170,15 +299,15 @@ void shell_install_signals(void)
     sigaction(SIGCHLD, &chld, NULL);
 
     if (g_interactive) {
-        /* No SA_RESTART: the editor's read() must wake up so the
-         * REPL can save history and exit with 128 + signal. In
-         * script/-c mode these keep their default disposition. */
-        struct sigaction term;
-        memset(&term, 0, sizeof(term));
-        term.sa_handler = on_terminate;
-        sigemptyset(&term.sa_mask);
-        sigaction(SIGHUP, &term, NULL);
-        sigaction(SIGTERM, &term, NULL);
+        /* No SA_RESTART (shell_restore_signal leaves sa_flags 0):
+         * the editor's read() must wake up so the REPL can save
+         * history and exit with 128 + signal. In script/-c mode
+         * these keep their default disposition. */
+        static const int terminate[] = { SIGHUP, SIGTERM };
+        for (size_t i = 0;
+             i < sizeof(terminate) / sizeof(terminate[0]); i++)
+            if (!signal_is_trapped(terminate[i]))
+                shell_restore_signal(terminate[i]);
     }
 }
 
@@ -205,9 +334,15 @@ int run_command_string(const char *command)
 {
     if (!command)
         return CRUSH_EXIT_ERROR;
-    /* run_line() itself splits a multi-line string into logical
-     * lines, honouring quotes and pending operators, so
-     * -c 'echo "a\nb"' and -c 'true &&\necho x' work. */
+    if (shell_option_get(OPT_VERBOSE)) {
+        fputs(command, stderr);
+        size_t len = strlen(command);
+        if (len == 0 || command[len - 1] != '\n')
+            fputc('\n', stderr);
+        fflush(stderr);
+    }
+    /* run_line() parses the whole string as one program, so
+     * multi-line -c text with compounds and here-docs works. */
     int status = run_line(command);
     if (g_should_exit)
         return g_exit_code;
@@ -245,8 +380,12 @@ int run_repl(void)
             return g_exit_code;
 
         /* Report finished background jobs before the prompt, never
-         * in the middle of a line being edited. */
+         * in the middle of a line being edited. Trap actions
+         * also run here, at a command boundary. */
         jobs_reap(1);
+        trap_run_pending();
+        if (g_should_exit)
+            return g_exit_code;
 
         char *prompt = build_prompt(last_duration);
         /* OSC 7 + OSC 133;A + title; the editor adds OSC 133;B
@@ -338,7 +477,30 @@ int crush_main(int argc, char **argv)
     }
 
     g_interactive = !opts.command && !opts.script_path &&
-                    isatty(STDIN_FILENO);
+                    !opts.read_stdin && isatty(STDIN_FILENO);
+
+    /* Variable table before config, so startup.crush sees the
+     * imported environment and its assignments are shell
+     * variables. Positional parameters: script path or the
+     * name after -c is $0, the rest $1..$n. */
+    var_init_from_environ();
+    if (opts.command) {
+        const char *name0 = opts.script_argv
+                                ? opts.script_argv[-1]
+                                : (argc > 0 ? argv[0] : CRUSH_NAME);
+        pos_set(name0, opts.script_argv, opts.script_argc);
+    } else if (opts.script_path) {
+        pos_set(opts.script_path, opts.script_argv,
+                opts.script_argc);
+    } else if (opts.read_stdin) {
+        pos_set(argc > 0 ? argv[0] : CRUSH_NAME,
+                opts.script_argv, opts.script_argc);
+    } else {
+        pos_set(argc > 0 ? argv[0] : CRUSH_NAME, NULL, 0);
+    }
+    if (opts.errexit) shell_option_set(OPT_ERREXIT, 1);
+    if (opts.nounset) shell_option_set(OPT_NOUNSET, 1);
+    if (opts.xtrace) shell_option_set(OPT_XTRACE, 1);
 
     /* Signals before config: startup.crush runs commands, and a
      * Ctrl-C there must not kill the shell. */
@@ -369,6 +531,8 @@ int crush_main(int argc, char **argv)
         }
     } else if (opts.command) {
         status = run_command_string(opts.command);
+    } else if (opts.read_stdin) {
+        status = run_stdin_script();
     } else if (opts.script_path) {
         if (strcmp(opts.script_path, "-") == 0)
             status = run_stdin_script();
@@ -388,8 +552,20 @@ int crush_main(int argc, char **argv)
                                 no prompt, no history */
     }
 
+    /* The EXIT trap runs exactly once on every shell-exit
+     * path (not for --help/--version, handled above, and not
+     * for the configurator, which ran no shell program). Its
+     * `exit n`, if any, replaces the status. */
+    int is_configurator = opts.script_path &&
+                          strcmp(opts.script_path, "config") == 0;
+    if (!is_configurator)
+        status = trap_run_exit(status);
+
     jobs_free_all();
     alias_free_all();
+    function_free_all();
+    trap_free_all();
+    var_free_all();
     config_free();
     return status;
 }

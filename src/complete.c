@@ -8,14 +8,18 @@
  *    (plus $? $$ $# $@ $* $! and positional $0..$n when present);
  *  - `%...`: running job ids ("%1", "%2", ...);
  *  - first word of a command (start, or after | ; & && ||, skipping
- *    VAR=value prefixes and timeout/sudo/command/env): builtins,
- *    aliases and executables on $PATH — or paths, when the word
- *    already contains a '/';
+ *    VAR=value prefixes, timeout/sudo/command/env/exec, and the
+ *    POSIX openers if/then/elif/else/while/until/do/{/!):
+ *    builtins, POSIX reserved words, aliases and executables on
+ *    $PATH — or paths, when the word already contains a '/'.
+ *    The same applies inside $(...) and backticks; inside
+ *    $((...)) bare variable names are offered;
  *  - starter specs: `git` subcommands (with descriptions) and
  *    branch names after checkout/switch/merge/rebase (read from
  *    .git/refs and packed-refs, no fork), `crush`
  *    config/reload/doctor, `kill` signals, `set` options,
- *    `history clear`;
+ *    `trap` signal names, `history clear`, `in`/`do` after
+ *    `for NAME`, `in` after `case WORD`;
  *  - after `cd`/`z`: directories only (`z` also offers the known
  *    directories from the frecency store);
  *  - otherwise: filesystem paths, directories with a trailing '/',
@@ -96,6 +100,8 @@ static int kind_priority(CompletionKind k)
     case COMPLETION_FILE: return 5;
     case COMPLETION_VARIABLE: return 6;
     case COMPLETION_JOB: return 7;
+    case COMPLETION_KEYWORD: return 1; /* a reserved word beats a
+                                          same-named executable */
     default: return 8;
     }
 }
@@ -290,6 +296,60 @@ static const Spec builtin_specs[] = {
     { "prevd", "previous directory" },
     { "nextd", "next directory" },
     { "dirh", "directory history" },
+    /* POSIX builtins the core is adding: described here so the
+     * menu is ready the moment builtin_names registers them, and
+     * offered by complete_command() until it does. */
+    { "return", "return from a function or sourced script" },
+    { "break", "leave the innermost loop" },
+    { "continue", "next iteration of the innermost loop" },
+    { "local", "declare a function-local variable" },
+    { "trap", "run a command when a signal arrives" },
+    { "eval", "run arguments as a command" },
+    { "exec", "replace the shell with a command" },
+    { "shift", "drop the first positional parameter" },
+    { "getopts", "parse options in a script" },
+    { "read", "read a line into variables" },
+    { "readonly", "mark a variable read-only" },
+    { "command", "run a command, bypassing functions" },
+    { NULL, NULL }
+};
+
+/* POSIX reserved words, offered in command position. The opener
+ * descriptions double as a tiny syntax reminder in the menu. */
+static const Spec keyword_specs[] = {
+    { "if", "if cmd; then ...; fi" },
+    { "then", "then-branch of an if" },
+    { "elif", "else-if branch" },
+    { "else", "else-branch of an if" },
+    { "fi", "close an if" },
+    { "for", "for name in words; do ...; done" },
+    { "while", "while cmd; do ...; done" },
+    { "until", "until cmd; do ...; done" },
+    { "do", "open a loop body" },
+    { "done", "close a for/while/until loop" },
+    { "case", "case word in pattern) ... ;; esac" },
+    { "esac", "close a case" },
+    { "function", "define a function" },
+    { "in", "for name in ... / case word in ..." },
+    { NULL, NULL }
+};
+
+/* Signal names for `trap 'cmd' SIGNAL...` (no leading dash,
+ * unlike kill). EXIT is the pseudo-signal for shell exit. */
+static const Spec trap_specs[] = {
+    { "EXIT", "when the shell exits" },
+    { "INT", "interrupt, like Ctrl-C (2)" },
+    { "TERM", "terminate (15)" },
+    { "HUP", "hangup (1)" },
+    { "QUIT", "quit with core dump (3)" },
+    { "USR1", "user signal 1 (10)" },
+    { "USR2", "user signal 2 (12)" },
+    { "PIPE", "broken pipe (13)" },
+    { "ALRM", "timer alarm (14)" },
+    { "WINCH", "window size changed (28)" },
+    { "CONT", "continue a stopped process (18)" },
+    { "STOP", "stop, cannot be caught (19)" },
+    { "KILL", "kill, cannot be caught (9)" },
     { NULL, NULL }
 };
 
@@ -373,7 +433,9 @@ static void complete_specs(const Spec *specs, const char *word,
 /* Context: variables                                                  */
 /* ------------------------------------------------------------------ */
 
-static void complete_variable(const char *prefix, int braced, CandVec *out)
+/* braced: ${NAME}; hash: ${#NAME} (length). Both imply braces. */
+static void complete_variable(const char *prefix, int braced, int hash,
+                              CandVec *out)
 {
     size_t plen = strlen(prefix);
     for (char **e = environ; e && *e; e++) {
@@ -383,12 +445,15 @@ static void complete_variable(const char *prefix, int braced, CandVec *out)
         size_t nlen = (size_t)(eq - *e);
         if (nlen >= plen && strncmp(*e, prefix, plen) == 0) {
             StrBuf b = {0};
-            if (braced)
+            if (hash)
+                sb_printf(&b, "${#%.*s}", (int)nlen, *e);
+            else if (braced)
                 sb_printf(&b, "${%.*s}", (int)nlen, *e);
             else
                 sb_printf(&b, "$%.*s", (int)nlen, *e);
             cand_push(out, sb_steal(&b), COMPLETION_VARIABLE,
-                      xstrdup("environment variable"));
+                      xstrdup(hash ? "length of the variable"
+                                   : "environment variable"));
         }
     }
     if (!braced) {
@@ -753,6 +818,23 @@ static void complete_command(const char *word, CandVec *out)
         if (strncmp(builtin_names[i], word, plen) == 0)
             cand_push_dup(out, builtin_names[i], COMPLETION_BUILTIN,
                           builtin_description(builtin_names[i]));
+    /* POSIX reserved words and the planned POSIX builtins. The
+     * builtins are offered even before the core registers them
+     * in builtin_names; once it does, dedup keeps one copy. */
+    for (int i = 0; keyword_specs[i].name; i++)
+        if (strncmp(keyword_specs[i].name, word, plen) == 0)
+            cand_push_dup(out, keyword_specs[i].name,
+                          COMPLETION_KEYWORD, keyword_specs[i].desc);
+    static const char *const planned_builtins[] = {
+        "return", "break", "continue", "local", "trap", "eval",
+        "exec", "shift", "getopts", "read", "readonly",
+        "command", NULL
+    };
+    for (int i = 0; planned_builtins[i]; i++)
+        if (strncmp(planned_builtins[i], word, plen) == 0)
+            cand_push_dup(out, planned_builtins[i],
+                          COMPLETION_BUILTIN,
+                          builtin_description(planned_builtins[i]));
     for (Alias *a = g_aliases; a; a = a->next) {
         if (strncmp(a->name, word, plen) == 0) {
             StrBuf d = {0};
@@ -901,7 +983,18 @@ static void analyse_segment(const char *line, int word_start,
             continue;
         }
         if (strcmp(w, "sudo") == 0 || strcmp(w, "command") == 0 ||
-            strcmp(w, "env") == 0 || strcmp(w, "nice") == 0)
+            strcmp(w, "env") == 0 || strcmp(w, "nice") == 0 ||
+            strcmp(w, "exec") == 0)
+            continue;
+        /* POSIX openers: the condition/body command follows, so
+         * `if ec<TAB>` and `while tr<TAB>` complete commands.
+         * Closers (fi/done/esac/}) stay the "command" so their
+         * argument position offers nothing (see complete_line). */
+        if (strcmp(w, "if") == 0 || strcmp(w, "then") == 0 ||
+            strcmp(w, "elif") == 0 || strcmp(w, "else") == 0 ||
+            strcmp(w, "while") == 0 || strcmp(w, "until") == 0 ||
+            strcmp(w, "do") == 0 || strcmp(w, "{") == 0 ||
+            strcmp(w, "!") == 0)
             continue;
         if (w[0] == '>' || w[0] == '<')
             continue; /* redirection before the command */
@@ -984,9 +1077,44 @@ int complete_line(const char *line, int cursor, Completion *out)
             if (!ok)
                 valid = 0;
         }
+        /* ${#VAR} length: the '#' leads, a name follows. A lone
+         * ${#} / $# is the argument count, handled as a special. */
+        int hash = braced && prefix[0] == '#' && prefix[1] != '\0';
+        if (hash)
+            prefix++;
         if (valid) {
             out->replace_start = start + (int)(dollar - word);
-            complete_variable(prefix, braced, &cands);
+            complete_variable(prefix, braced, hash, &cands);
+            free(word);
+            return finish(out, &cands);
+        }
+    }
+
+    /* Inside $((...)) arithmetic, variables are bare names:
+     * offer environment names with no $ and no braces. The word
+     * itself starts after a '(' delimiter, so look backwards for
+     * an unclosed "$ ((" — written without the space in code. */
+    {
+        int arith = 0;
+        for (int i = 0; i + 2 < start; i++) {
+            if (line[i] == '$' && line[i + 1] == '(' &&
+                line[i + 2] == '(')
+                arith = 1;
+            else if (line[i] == ')' && line[i + 1] == ')')
+                arith = 0;
+        }
+        if (arith) {
+            size_t plen = strlen(word);
+            for (char **e = environ; e && *e; e++) {
+                const char *eq = strchr(*e, '=');
+                if (!eq)
+                    continue;
+                size_t nlen = (size_t)(eq - *e);
+                if (nlen >= plen && strncmp(*e, word, plen) == 0)
+                    cand_push(&cands, xstrndup(*e, nlen),
+                              COMPLETION_VARIABLE,
+                              xstrdup("variable (arithmetic)"));
+            }
             free(word);
             return finish(out, &cands);
         }
@@ -1007,7 +1135,8 @@ int complete_line(const char *line, int cursor, Completion *out)
         const char *arg1 = arg_idx >= 2
                                ? seg.words.items[seg.command_idx + 1] : NULL;
 
-        if (cmd && (strcmp(cmd, "export") == 0 || strcmp(cmd, "unset") == 0) &&
+        if (cmd && (strcmp(cmd, "export") == 0 || strcmp(cmd, "unset") == 0 ||
+                    strcmp(cmd, "local") == 0) &&
             !strchr(word, '=') && !strchr(word, '/')) {
             size_t plen = strlen(word);
             for (char **e = environ; e && *e; e++) {
@@ -1051,17 +1180,101 @@ int complete_line(const char *line, int cursor, Completion *out)
             if (cands.len == 0 && word[0] != '-')
                 complete_file(word, 0, 0, &cands);
         } else if (cmd && strcmp(cmd, "set") == 0 && arg_idx == 1) {
+            /* crush's own `set pipefail on|off` spelling, plus
+             * the POSIX flag and -o spellings. Descriptions say
+             * what each option does, not just its name. */
             static const Spec set_specs[] = {
                 { "pipefail", "pipeline status from last failure" },
                 { "trace", "narrate fork/exec" },
+                { "-e", "errexit: exit on a failing command" },
+                { "+e", "turn errexit off" },
+                { "-u", "nounset: error on unset variables" },
+                { "+u", "turn nounset off" },
+                { "-x", "xtrace: echo commands as they run" },
+                { "+x", "turn xtrace off" },
+                { "-a", "allexport: export every variable set" },
+                { "+a", "turn allexport off" },
+                { "-f", "noglob: disable pathname expansion" },
+                { "+f", "turn noglob off" },
+                { "-C", "noclobber: refuse to overwrite with >" },
+                { "+C", "turn noclobber off" },
+                { "-n", "noexec: read commands, do not run them" },
+                { "+n", "turn noexec off" },
+                { "-v", "verbose: print input lines as read" },
+                { "+v", "turn verbose off" },
+                { "-b", "notify: report job completion at once" },
+                { "-m", "monitor: job control" },
+                { "-o", "set an option by name" },
+                { "+o", "unset an option by name" },
+                { "--", "end of options; set positional parameters" },
                 { NULL, NULL }
             };
             complete_specs(set_specs, word, &cands);
+        } else if (cmd && strcmp(cmd, "set") == 0 && arg_idx == 2 &&
+                   arg1 && (strcmp(arg1, "-o") == 0 ||
+                            strcmp(arg1, "+o") == 0)) {
+            static const Spec set_option_names[] = {
+                { "errexit", "exit on a failing command (-e)" },
+                { "nounset", "error on unset variables (-u)" },
+                { "xtrace", "echo commands as they run (-x)" },
+                { "pipefail", "pipeline status from last failure" },
+                { "allexport", "export every variable set (-a)" },
+                { "noglob", "disable pathname expansion (-f)" },
+                { "noclobber", "refuse to overwrite with > (-C)" },
+                { "notify", "report job completion at once (-b)" },
+                { "hashall", "hash commands on definition (-h)" },
+                { "monitor", "job control (-m)" },
+                { "noexec", "read commands, do not run them (-n)" },
+                { "verbose", "print input lines as read (-v)" },
+                { "wordsplit", "POSIX field splitting after expansion" },
+                { "trace", "narrate fork/exec" },
+                { NULL, NULL }
+            };
+            complete_specs(set_option_names, word, &cands);
         } else if (cmd && strcmp(cmd, "set") == 0 && arg_idx == 2) {
             static const Spec onoff[] = {
                 { "on", "enable" }, { "off", "disable" }, { NULL, NULL }
             };
             complete_specs(onoff, word, &cands);
+        } else if (cmd && strcmp(cmd, "trap") == 0 && arg_idx >= 2) {
+            /* trap 'cmd' SIGNAL... — the action (arg 1) is a
+             * string and gets no completion; signals follow. */
+            complete_specs(trap_specs, word, &cands);
+            for (int i = 0; i < cands.len; i++)
+                cands.items[i].kind = COMPLETION_KEYWORD;
+        } else if (cmd && strcmp(cmd, "for") == 0 && arg_idx == 2) {
+            static const Spec for_specs[] = {
+                { "in", "for name in words; do ..." },
+                { "do", "for name; do ... (over \"$@\")" },
+                { NULL, NULL }
+            };
+            complete_specs(for_specs, word, &cands);
+            for (int i = 0; i < cands.len; i++)
+                cands.items[i].kind = COMPLETION_KEYWORD;
+        } else if (cmd && strcmp(cmd, "case") == 0 && arg_idx == 2) {
+            static const Spec case_specs[] = {
+                { "in", "case word in pattern) ... ;; esac" },
+                { NULL, NULL }
+            };
+            complete_specs(case_specs, word, &cands);
+            for (int i = 0; i < cands.len; i++)
+                cands.items[i].kind = COMPLETION_KEYWORD;
+        } else if (cmd && ((strcmp(cmd, "for") == 0 && arg_idx == 1) ||
+                           strcmp(cmd, "case") == 0 ||
+                           strcmp(cmd, "function") == 0 ||
+                           strcmp(cmd, "return") == 0 ||
+                           strcmp(cmd, "break") == 0 ||
+                           strcmp(cmd, "continue") == 0 ||
+                           strcmp(cmd, "shift") == 0 ||
+                           strcmp(cmd, "getopts") == 0 ||
+                           strcmp(cmd, "trap") == 0 ||
+                           strcmp(cmd, "fi") == 0 ||
+                           strcmp(cmd, "done") == 0 ||
+                           strcmp(cmd, "esac") == 0 ||
+                           strcmp(cmd, "}") == 0)) {
+            /* A name, a number, a pattern or nothing at all goes
+             * here — offering file names would only mislead. */
+            (void)0;
         } else if (cmd && strcmp(cmd, "history") == 0 && arg_idx == 1) {
             static const Spec hist_specs[] = {
                 { "clear", "forget all history" }, { NULL, NULL }

@@ -142,13 +142,82 @@ static int is_existing_path_word(const char *w)
     return ok;
 }
 
+/* POSIX reserved words. Only special in command position (plus
+ * `in` in the two spots the state machine below tracks); as
+ * arguments they are ordinary words, so `echo if` stays plain. */
+static const char *const keyword_words[] = {
+    "if", "then", "elif", "else", "fi",
+    "for", "while", "until", "do", "done",
+    "case", "esac", "function", "{", "}", "!",
+    NULL
+};
+
+/* Openers after which the next word is again a command word:
+ * the condition of if/while/until, the body after then/else/do,
+ * a brace group, and `!` negation. */
+static int keyword_opens_command(const char *w)
+{
+    static const char *const openers[] = {
+        "if", "elif", "while", "until", "then", "else", "do",
+        "{", "!", NULL
+    };
+    for (int i = 0; openers[i]; i++)
+        if (strcmp(w, openers[i]) == 0)
+            return 1;
+    return 0;
+}
+
+static int is_keyword(const char *w)
+{
+    for (int i = 0; keyword_words[i]; i++)
+        if (strcmp(w, keyword_words[i]) == 0)
+            return 1;
+    return 0;
+}
+
+/* POSIX builtins the core is adding. They read as BUILTIN here
+ * even before builtin_names registers them (display only), so a
+ * half-landed core never flashes them INVALID; once registered,
+ * is_builtin() covers them and this list is just belt and braces.
+ * `set` is already a builtin and needs no entry. */
+static int is_planned_builtin(const char *w)
+{
+    static const char *const planned[] = {
+        "return", "break", "continue", "local", "trap", "eval",
+        "exec", "shift", "getopts", "read", "readonly",
+        "command", NULL
+    };
+    for (int i = 0; planned[i]; i++)
+        if (strcmp(w, planned[i]) == 0)
+            return 1;
+    return 0;
+}
+
+/* `name()` — a function definition header in command position. */
+static int is_function_def(const char *w)
+{
+    size_t n = strlen(w);
+    if (n < 3 || w[n - 2] != '(' || w[n - 1] != ')')
+        return 0;
+    if (!(isalpha((unsigned char)w[0]) || w[0] == '_'))
+        return 0;
+    for (size_t i = 1; i + 2 < n; i++)
+        if (!(isalnum((unsigned char)w[i]) || w[i] == '_'))
+            return 0;
+    return 1;
+}
+
 static HighlightClass classify_command(const char *w, int flags)
 {
+    if (is_keyword(w)) /* "{" / "}" are not "literal" words */
+        return HIGHLIGHT_KEYWORD;
     if (!is_literal_word(w))
         return HIGHLIGHT_COMMAND; /* cannot judge statically */
+    if (is_function_def(w))
+        return HIGHLIGHT_COMMAND;
     if (alias_get(w))
         return HIGHLIGHT_ALIAS;
-    if (is_builtin(w))
+    if (is_builtin(w) || is_planned_builtin(w))
         return HIGHLIGHT_BUILTIN;
     if (!(flags & HIGHLIGHT_CHECK_COMMANDS))
         return HIGHLIGHT_COMMAND;
@@ -177,10 +246,49 @@ static int variable_len(const char *w, int i, int end)
         return 0;
     char c = w[i + 1];
     if (c == '{') {
+        /* ${...} with nesting: ${A:-${B}} is one span. */
+        int depth = 1;
         int j = i + 2;
-        while (j < end && w[j] != '}')
+        while (j < end && depth > 0) {
+            if (w[j] == '{' && j > i && w[j - 1] == '$')
+                depth++;
+            else if (w[j] == '}')
+                depth--;
             j++;
-        return (j < end ? j + 1 : end) - i;
+        }
+        return j - i;
+    }
+    if (c == '(') {
+        /* $(...) command substitution and $((...)) arithmetic:
+         * balanced parentheses, quotes inside honoured so a ')'
+         * in a string does not end the span early. Unterminated
+         * (still typing) runs to the end of the word. */
+        int depth = 0;
+        int j = i + 1;
+        char quote = 0;
+        while (j < end) {
+            char d = w[j];
+            if (quote) {
+                if (d == quote)
+                    quote = 0;
+                else if (d == '\\' && quote == '"' && j + 1 < end)
+                    j++;
+            } else if (d == '\'' || d == '"') {
+                quote = d;
+            } else if (d == '\\' && j + 1 < end) {
+                j++;
+            } else if (d == '(') {
+                depth++;
+            } else if (d == ')') {
+                depth--;
+                if (depth == 0) {
+                    j++;
+                    break;
+                }
+            }
+            j++;
+        }
+        return j - i;
     }
     if (isalpha((unsigned char)c) || c == '_') {
         int j = i + 1;
@@ -231,6 +339,19 @@ static void highlight_word(Highlight *out, const char *line,
                 j++; /* closing quote */
             span_add(out, seg, j, HIGHLIGHT_STRING);
             i = plain_from = j;
+        } else if (c == '`') {
+            /* Backtick command substitution, like $(...). */
+            int j = i + 1;
+            while (j < end && line[j] != '`') {
+                if (line[j] == '\\' && j + 1 < end)
+                    j++;
+                j++;
+            }
+            if (j < end)
+                j++; /* closing backtick */
+            span_add(out, plain_from, i, base);
+            span_add(out, i, j, HIGHLIGHT_VARIABLE);
+            i = plain_from = j;
         } else if (c == '$') {
             int vl = variable_len(line, i, end);
             if (vl > 0) {
@@ -275,21 +396,103 @@ int highlight_line(const char *line, int flags, Highlight *out)
     int timeout_arg = 0;   /* next word is timeout's duration */
     int end_of_options = 0;
     int prev_end = 0;
+    /* POSIX structure tracking (display only, deliberately shallow:
+     * one case level, no attempt to validate). for_state:
+     * 1 = want the loop variable, 2 = want `in`/`do`,
+     * 3 = in the word list. case_state: 1 = want the subject,
+     * 2 = want `in`, 3 = want a pattern, 4 = in a clause. */
+    int for_state = 0;
+    int case_state = 0;
+    int func_name = 0;     /* next word names a function */
+    int expect_brace = 0;  /* function header seen; `{` follows */
+    int prev_semi_end = -1; /* end of previous ';', for `;;` */
 
     for (int t = 0; t < ntok; t++) {
         Token *tok = &toks[t];
         if (tok->type == T_END)
             break;
-        /* A newline in the gap resets command position. */
+        /* A newline in the gap resets command position, but not
+         * for/case structure: `for x in a b` <newline> `do ...`
+         * and a case pattern on the next line are still inside
+         * their construct. A newline does end a for word list. */
         for (int k = prev_end; k < tok->start; k++)
             if (line[k] == '\n') {
-                at_cmd = 1;
+                if (case_state != 3)
+                    at_cmd = 1;
+                if (for_state == 3)
+                    for_state = 2;
                 after_redir = prefix = timeout_arg = 0;
                 end_of_options = 0;
             }
         prev_end = tok->end;
 
         switch (tok->type) {
+        case T_DSEMI:
+        case T_DSEMI_AND:
+            /* Case arm terminators: a pattern comes next. */
+            span_add(out, tok->start, tok->end, HIGHLIGHT_OPERATOR);
+            case_state = 3;
+            at_cmd = 0;
+            after_redir = prefix = timeout_arg = 0;
+            end_of_options = 0;
+            prev_semi_end = -1;
+            break;
+        case T_SEMI_AND:
+            /* Fall through into the next arm's body. */
+            span_add(out, tok->start, tok->end, HIGHLIGHT_OPERATOR);
+            case_state = 4;
+            at_cmd = 1;
+            after_redir = prefix = timeout_arg = 0;
+            end_of_options = 0;
+            prev_semi_end = -1;
+            break;
+        case T_NEWLINE:
+            if (case_state != 3)
+                at_cmd = 1;
+            if (for_state == 3)
+                for_state = 2;
+            after_redir = prefix = timeout_arg = 0;
+            end_of_options = 0;
+            prev_semi_end = -1;
+            break;
+        case T_LPAREN:
+            span_add(out, tok->start, tok->end, HIGHLIGHT_OPERATOR);
+            if (case_state != 3)
+                at_cmd = 1; /* subshell body; case pattern: not */
+            prev_semi_end = -1;
+            break;
+        case T_RPAREN:
+            span_add(out, tok->start, tok->end, HIGHLIGHT_OPERATOR);
+            if (case_state == 3) {
+                case_state = 4; /* pattern done, clause follows */
+                at_cmd = 1;
+            } else {
+                /* Subshell done (redirs may follow), unless this
+                 * closed a function header: `{` is next. */
+                at_cmd = expect_brace;
+            }
+            prev_semi_end = -1;
+            break;
+        case T_REDIR_HEREDOC: {
+            span_add(out, tok->start, tok->end, HIGHLIGHT_REDIRECTION);
+            /* The delimiter word sits in the gap after the
+             * operator span (lexer.h): style it like a string so
+             * the eye pairs it with the body. The body itself is
+             * on later lines and gets no spans yet. */
+            int j = tok->end;
+            int len = (int)strlen(line);
+            while (j < len && !isspace((unsigned char)line[j]) &&
+                   !strchr("|&;<>", line[j]))
+                j++;
+            span_add(out, tok->end, j, HIGHLIGHT_STRING);
+            prev_semi_end = -1;
+            break;
+        }
+        case T_REDIR_HERESTRING:
+            span_add(out, tok->start, tok->end, HIGHLIGHT_REDIRECTION);
+            after_redir = 2; /* target word reads as a string */
+            prev_semi_end = -1;
+            break;
         case T_PIPE:
         case T_AND:
         case T_OR:
@@ -299,6 +502,16 @@ int highlight_line(const char *line, int flags, Highlight *out)
             at_cmd = 1;
             after_redir = prefix = timeout_arg = 0;
             end_of_options = 0;
+            if (for_state == 3)
+                for_state = 2; /* list ended; `do` comes next */
+            /* `;;` ends a case clause: a pattern comes next,
+             * not a command. Two adjacent ';' tokens. */
+            if (tok->type == T_SEMI && case_state == 4 &&
+                prev_semi_end == tok->start) {
+                case_state = 3;
+                at_cmd = 0;
+            }
+            prev_semi_end = tok->type == T_SEMI ? tok->end : -1;
             break;
         case T_REDIR_FILE:
             span_add(out, tok->start, tok->end, HIGHLIGHT_REDIRECTION);
@@ -314,9 +527,13 @@ int highlight_line(const char *line, int flags, Highlight *out)
             break;
         case T_WORD: {
             const char *w = tok->text;
+            prev_semi_end = -1;
             if (after_redir) {
-                HighlightClass base = HIGHLIGHT_PLAIN;
-                if ((flags & HIGHLIGHT_CHECK_PATHS) &&
+                HighlightClass base = after_redir == 2
+                                          ? HIGHLIGHT_STRING
+                                          : HIGHLIGHT_PLAIN;
+                if (after_redir == 1 &&
+                    (flags & HIGHLIGHT_CHECK_PATHS) &&
                     is_existing_path_word(w))
                     base = HIGHLIGHT_PATH;
                 highlight_word(out, line, tok->start, tok->end, base);
@@ -328,6 +545,70 @@ int highlight_line(const char *line, int flags, Highlight *out)
                                HIGHLIGHT_OPTION);
                 timeout_arg = 0;
                 prefix = 1; /* the real command follows */
+                break;
+            }
+            /* POSIX structure words, before generic command /
+             * argument handling. None of these is ever INVALID:
+             * highlighting describes, the parser judges. */
+            if (func_name) {
+                highlight_word(out, line, tok->start, tok->end,
+                               HIGHLIGHT_COMMAND);
+                func_name = 0;
+                expect_brace = 1;
+                at_cmd = 1; /* the `{` body opener follows */
+                break;
+            }
+            if (for_state == 1) {
+                highlight_word(out, line, tok->start, tok->end,
+                               HIGHLIGHT_ASSIGNMENT);
+                for_state = 2;
+                at_cmd = 0;
+                break;
+            }
+            if (for_state == 2 &&
+                (strcmp(w, "in") == 0 || strcmp(w, "do") == 0)) {
+                highlight_word(out, line, tok->start, tok->end,
+                               HIGHLIGHT_KEYWORD);
+                for_state = strcmp(w, "in") == 0 ? 3 : 0;
+                at_cmd = for_state == 0;
+                break;
+            }
+            if (for_state == 3) {
+                highlight_word(out, line, tok->start, tok->end,
+                               HIGHLIGHT_PLAIN);
+                break; /* list item, even if spelled `do` */
+            }
+            if (case_state == 1) {
+                highlight_word(out, line, tok->start, tok->end,
+                               HIGHLIGHT_PLAIN);
+                case_state = 2;
+                at_cmd = 0;
+                break;
+            }
+            if (case_state == 2 && strcmp(w, "in") == 0) {
+                highlight_word(out, line, tok->start, tok->end,
+                               HIGHLIGHT_KEYWORD);
+                case_state = 3;
+                at_cmd = 0;
+                break;
+            }
+            if (case_state == 3) {
+                if (strcmp(w, "esac") == 0) {
+                    highlight_word(out, line, tok->start, tok->end,
+                                   HIGHLIGHT_KEYWORD);
+                    case_state = 0;
+                    at_cmd = 0;
+                    break;
+                }
+                /* A pattern, possibly `a|b)` in one word or with
+                 * the `)` as its own word. Patterns are globs:
+                 * plain, never a command, never INVALID. */
+                highlight_word(out, line, tok->start, tok->end,
+                               HIGHLIGHT_PLAIN);
+                if (strchr(w, ')')) {
+                    case_state = 4;
+                    at_cmd = 1;
+                }
                 break;
             }
             if (at_cmd || prefix) {
@@ -342,16 +623,41 @@ int highlight_line(const char *line, int flags, Highlight *out)
                     break; /* sudo -E cmd */
                 }
                 HighlightClass cls = classify_command(w, flags);
+                /* name ( ) { ...; } — a definition, not a call:
+                 * the name is never INVALID, `{` follows. */
+                if (t + 1 < ntok && toks[t + 1].type == T_LPAREN &&
+                    cls != HIGHLIGHT_KEYWORD) {
+                    cls = HIGHLIGHT_COMMAND;
+                    expect_brace = 1;
+                }
                 highlight_word(out, line, tok->start, tok->end, cls);
                 at_cmd = 0;
                 prefix = 0;
                 end_of_options = 0;
                 if (strcmp(w, "sudo") == 0 ||
                     strcmp(w, "command") == 0 ||
-                    strcmp(w, "env") == 0)
-                    prefix = 1;
+                    strcmp(w, "env") == 0 ||
+                    strcmp(w, "exec") == 0)
+                    prefix = 1; /* exec cmd: cmd is a command */
                 else if (strcmp(w, "timeout") == 0)
                     timeout_arg = 1;
+                else if (keyword_opens_command(w)) {
+                    if (strcmp(w, "{") == 0)
+                        expect_brace = 0;
+                    at_cmd = 1; /* if/then/do/{/!: body follows */
+                }
+                else if (strcmp(w, "for") == 0)
+                    for_state = 1;
+                else if (strcmp(w, "case") == 0 && case_state == 0)
+                    case_state = 1;
+                else if (strcmp(w, "esac") == 0)
+                    case_state = 0;
+                else if (strcmp(w, "function") == 0)
+                    func_name = 1;
+                else if (is_function_def(w)) {
+                    expect_brace = 1;
+                    at_cmd = 1; /* the `{` body opener follows */
+                }
                 break;
             }
             /* Ordinary argument. */
@@ -368,6 +674,10 @@ int highlight_line(const char *line, int flags, Highlight *out)
             break;
         }
         case T_END:
+            break;
+        default:
+            /* A token kind this module predates (core POSIX work
+             * may add some): leave it plain rather than guess. */
             break;
         }
     }
@@ -411,6 +721,11 @@ void highlight_class_escape(HighlightClass cls, char *buf, size_t bufsz)
     case HIGHLIGHT_ASSIGNMENT: spec = g_cfg.color_host; break;
     case HIGHLIGHT_PATH: spec = "underline"; break;
     case HIGHLIGHT_COMMENT: spec = "dim"; break;
+    case HIGHLIGHT_KEYWORD:
+        snprintf(composed, sizeof(composed), "bold %s",
+                 g_cfg.color_cwd ? g_cfg.color_cwd : "none");
+        spec = composed;
+        break;
     }
     if (spec)
         config_color_escape(spec, buf, bufsz);

@@ -6,17 +6,86 @@
 #include <dirent.h>
 #include <sys/stat.h>
 
-/* `set pipefail on|off` (builtins.c): when on, a pipeline's status
- * is the last stage that failed instead of the last stage. */
-int g_pipefail = 0;
+extern char **environ;
 
 /* >0 while a script file (or stdin script) is executing, so the
  * ls builtin can delegate to the system ls in scripts even when
- * stdout is a terminal: scripts see plain, stable output. */
+ * stdout is a terminal: scripts see plain, stable output. Also
+ * the source-nesting depth guard. */
 int crush_in_script = 0;
+
+/* >0 inside a sourced file, where `return` is meaningful. */
+int crush_source_depth = 0;
+
+/* Errexit exemption of the command currently running a builtin,
+ * so eval/source/trap actions inherit the context they were
+ * invoked from (run_line has no ExecCtx parameter). */
+int crush_errexit_exempt = 0;
 
 /* Defined in builtins.c: the shared directory-change path. */
 int crush_change_dir(const char *verb, const char *dir, int print_dir);
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static void errexit_check(int status, ExecCtx ctx) {
+    if (status != 0 && !ctx.errexit_exempt && !g_should_exit &&
+        shell_option_get(OPT_ERREXIT)) {
+        g_should_exit = 1;
+        g_exit_code = status;
+    }
+}
+
+/* Expansion/redirection error on a special builtin (or a
+ * readonly assignment) exits a non-interactive shell. */
+static void fatal_special_error(int status) {
+    if (!g_interactive && !g_should_exit) {
+        g_should_exit = 1;
+        g_exit_code = status;
+    }
+}
+
+/* Leave a forked subshell child: an EXIT trap set inside the
+ * subshell runs now (the inherited one was reset on entry, so
+ * it does not), and an `exit n` in that trap replaces the
+ * status, exactly as at shell exit. Never returns. */
+static _Noreturn void subshell_exit(int status) {
+    status = trap_run_exit(status);
+    fflush(NULL);
+    _exit(status & 0xFF);
+}
+
+/* Job-table label for a node: its source text, newlines folded. */
+static char *node_label(const Node *node) {
+    if (!node->text || !*node->text)
+        return xstrdup(CRUSH_NAME);
+    char *label = xstrdup(node->text);
+    for (char *p = label; *p; p++)
+        if (*p == '\n' || *p == '\t') *p = ' ';
+    return label;
+}
+
+/* Reset signal dispositions in a forked child. Signals the
+ * user trapped to ignore stay ignored, per POSIX; everything
+ * the shell ignores or handles for itself goes back to the
+ * default so children die on Ctrl-C like normal programs. */
+static void child_reset_signals(void) {
+    static const int sigs[] = {
+        SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGCHLD,
+        SIGPIPE, SIGALRM, SIGWINCH, SIGTERM, SIGHUP
+    };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        const Trap *t = trap_get(sigs[i]);
+        if (t && t->state == TRAP_IGNORE)
+            signal(sigs[i], SIG_IGN);
+        else
+            signal(sigs[i], SIG_DFL);
+    }
+    sigset_t empty;
+    sigemptyset(&empty);
+    sigprocmask(SIG_SETMASK, &empty, NULL);
+}
 
 /* ------------------------------------------------------------------ */
 /* Did-you-mean for command-not-found                                  */
@@ -25,8 +94,6 @@ int crush_change_dir(const char *verb, const char *dir, int print_dir);
 static int edit_distance(const char *a, const char *b) {
     size_t la = strlen(a), lb = strlen(b);
     if (la > 64 || lb > 64) return 99;
-    /* Damerau-Levenshtein (optimal string alignment): a swapped
-     * pair (gti -> git) costs 1, not 2. */
     static int d[65][65];
     for (size_t i = 0; i <= la; i++) d[i][0] = (int)i;
     for (size_t j = 0; j <= lb; j++) d[0][j] = (int)j;
@@ -60,8 +127,6 @@ static void consider_candidate(const char *name, const char *candidate,
     }
 }
 
-/* Closest builtin/alias/$PATH executable within edit distance 2
- * (ties: shortest distance, then alphabetical), or NULL. */
 static char *did_you_mean(const char *name) {
     char *best = NULL;
     int best_dist = 99;
@@ -69,7 +134,10 @@ static char *did_you_mean(const char *name) {
         consider_candidate(name, builtin_names[i], &best, &best_dist);
     for (Alias *a = g_aliases; a; a = a->next)
         consider_candidate(name, a->name, &best, &best_dist);
-    const char *path = getenv("PATH");
+    for (ShellFunction *f = g_functions; f; f = f->next)
+        consider_candidate(name, f->name, &best, &best_dist);
+    const char *path = var_get("PATH");
+    if (!path) path = getenv("PATH");
     if (path) {
         char *copy = xstrdup(path);
         for (char *dir = copy; dir;) {
@@ -81,7 +149,6 @@ static char *did_you_mean(const char *name) {
                 struct dirent *de;
                 while ((de = readdir(dp)) != NULL) {
                     if (de->d_name[0] == '.') continue;
-                    /* Cheap length filter before stat. */
                     long diff = (long)strlen(de->d_name) -
                                 (long)strlen(name);
                     if (diff < -2 || diff > 2) continue;
@@ -102,28 +169,224 @@ static char *did_you_mean(const char *name) {
     return best;
 }
 
+/* ------------------------------------------------------------------ */
+/* xtrace                                                              */
+/* ------------------------------------------------------------------ */
+
+static int needs_quoting(const char *s) {
+    if (!*s) return 1;
+    for (; *s; s++)
+        if (strchr(" \t\n'\"\\$`!#&|;<>(){}[]*?~", *s))
+            return 1;
+    return 0;
+}
+
+void xtrace_simple(char **argv, int argc,
+                   const Redir *redirs, int nredirs) {
+    char *ps4 = NULL;
+    const char *raw_ps4 = var_get("PS4");
+    if (!raw_ps4 || expand_dquoted(raw_ps4, &ps4) < 0) {
+        free(ps4);
+        ps4 = xstrdup("+ ");
+    }
+    fputs(ps4, stderr);
+    free(ps4);
+    for (int i = 0; i < argc; i++) {
+        if (i) fputc(' ', stderr);
+        if (needs_quoting(argv[i])) {
+            fputc('\'', stderr);
+            for (const char *p = argv[i]; *p; p++) {
+                if (*p == '\'') fputs("'\\''", stderr);
+                else fputc(*p, stderr);
+            }
+            fputc('\'', stderr);
+        } else {
+            fputs(argv[i], stderr);
+        }
+    }
+    for (int i = 0; i < nredirs; i++) {
+        const Redir *r = &redirs[i];
+        switch (r->kind) {
+        case REDIR_FILE:
+            fprintf(stderr, " %d%s%s", r->fd,
+                    r->dup_word ? (r->input ? "<&" : ">&") :
+                    r->read_write ? "<>" :
+                    r->input ? "<" : r->append ? ">>" :
+                    r->clobber ? ">|" : ">",
+                    r->file ? r->file : "");
+            break;
+        case REDIR_DUP:
+            fprintf(stderr, " %d>&%d", r->fd, r->from_fd);
+            break;
+        case REDIR_CLOSE:
+            fprintf(stderr, " %d>&-", r->fd);
+            break;
+        case REDIR_HEREDOC:
+            if (r->herestring)
+                fprintf(stderr, " %d<<<%s", r->fd,
+                        r->file ? r->file : "");
+            else
+                fprintf(stderr, " %d<<EOF", r->fd);
+            break;
+        }
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+}
 
 /* ------------------------------------------------------------------ */
 /* Redirections                                                        */
 /*                                                                     */
-/* Applied strictly in source order (the parser's ordered Redir       */
-/* list), so `cmd >f 2>&1` merges stderr into f while                */
-/* `cmd 2>&1 >f` keeps stderr on the original stdout, and an         */
-/* overridden target (`>a >b`) still creates a. The first failing    */
-/* redirection stops the rest, as in POSIX shells.                    */
+/* Applied strictly in source order, so `cmd >f 2>&1` merges         */
+/* stderr into f while `cmd 2>&1 >f` keeps stderr on the original    */
+/* stdout, and an overridden target (`>a >b`) still creates a.       */
+/* Here-doc bodies expand at apply time and are fed through an       */
+/* unlinked temporary file, so a body larger than a pipe buffer      */
+/* cannot deadlock and the reader can seek.                          */
 /* ------------------------------------------------------------------ */
 
-static int open_redirect(const Redir *r) {
-    char *f = expand_one(r->file);
+struct SavedFds {
+    struct { int fd; int saved; } *list;
+    int n;
+};
+
+SavedFds *save_redir_fds(const Redir *redirs, int n) {
+    SavedFds *s = xmalloc(sizeof(SavedFds));
+    s->list = NULL;
+    s->n = 0;
+    int cap = 0;
+    /* Saved copies must not land on a descriptor that is itself
+     * a redirection target yet to be saved. */
+    int min_saved = 10;
+    for (int i = 0; i < n; i++)
+        if (redirs[i].fd >= min_saved)
+            min_saved = redirs[i].fd + 1;
+    for (int i = 0; i < n; i++) {
+        /* `>&$x` may turn out to wire stderr too (both streams
+         * to a file), so save fd 2 alongside fd 1 for it. */
+        int fds[2] = { redirs[i].fd, -1 };
+        if (redirs[i].dup_word && redirs[i].both)
+            fds[1] = STDERR_FILENO;
+        for (int j = 0; j < 2 && fds[j] >= 0; j++) {
+            int fd = fds[j];
+            int seen = 0;
+            for (int k = 0; k < s->n; k++)
+                if (s->list[k].fd == fd) seen = 1;
+            if (seen) continue;
+            if (s->n + 1 > cap) {
+                cap = cap ? cap * 2 : 4;
+                s->list = xrealloc(s->list,
+                                   sizeof(*s->list) * (size_t)cap);
+            }
+            s->list[s->n].fd = fd;
+            s->list[s->n].saved =
+                fcntl(fd, F_DUPFD_CLOEXEC, min_saved);
+            s->n++;
+        }
+    }
+    return s;
+}
+
+void restore_redir_fds(SavedFds *s) {
+    if (!s) return;
+    for (int i = 0; i < s->n; i++) {
+        if (s->list[i].saved >= 0) {
+            dup2(s->list[i].saved, s->list[i].fd);
+            close(s->list[i].saved);
+        } else {
+            close(s->list[i].fd); /* was closed before */
+        }
+    }
+    free(s->list);
+    free(s);
+}
+
+static int redir_dup_to(int from, int to, const char *what) {
+    if (from == to) {
+        fcntl(from, F_SETFD, 0); /* drop CLOEXEC */
+        return 0;
+    }
+    if (dup2(from, to) < 0) {
+        fprintf(stderr, "crush: %s: %s\n", what, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int apply_redir_file(const Redir *r, int *subst_status,
+                            int *had_subst) {
+    char *f = NULL;
+    int ss = -1;
+    if (expand_one_ex(r->file, &f, &ss) < 0)
+        return -1;
+    if (ss >= 0) {
+        *had_subst = 1;
+        *subst_status = ss;
+    }
     if (!*f) {
         fprintf(stderr, "crush: %s: ambiguous redirect\n", r->file);
         free(f);
         return -1;
     }
-    int flags = r->input ? O_RDONLY
-                         : O_WRONLY | O_CREAT |
-                               (r->append ? O_APPEND : O_TRUNC);
-    int fd = open(f, flags, 0644);
+    if (r->dup_word) {
+        /* `[n]>&$x`: the expanded word decides — digits dup,
+         * `-` closes, anything else is a file for `>&word`
+         * (both streams) and ambiguous for other fds. */
+        if (strcmp(f, "-") == 0) {
+            if (g_trace)
+                fprintf(stderr, "[trace] close(%d) %d>&-\n",
+                        r->fd, r->fd);
+            close(r->fd);
+            free(f);
+            return 0;
+        }
+        long target = 0;
+        int digits = 1;
+        for (const char *p = f; *p; p++) {
+            if (*p < '0' || *p > '9') {
+                digits = 0;
+                break;
+            }
+            target = target * 10 + (*p - '0');
+            if (target > 1024) {
+                digits = 0;
+                break;
+            }
+        }
+        if (digits) {
+            if (g_trace)
+                fprintf(stderr, "[trace] dup2(%ld, %d) %d>&%ld\n",
+                        target, r->fd, r->fd, target);
+            int rc = redir_dup_to((int)target, r->fd, f);
+            free(f);
+            return rc;
+        }
+        if (!r->both) {
+            fprintf(stderr, "crush: %s: ambiguous redirect\n", f);
+            free(f);
+            return -1;
+        }
+        /* Both streams to the file named below. */
+    }
+    int writing = !r->input && !r->read_write;
+    if (writing && !r->append && !r->clobber &&
+        shell_option_get(OPT_NOCLOBBER)) {
+        struct stat st;
+        if (stat(f, &st) == 0 && S_ISREG(st.st_mode)) {
+            fprintf(stderr,
+                    "crush: %s: cannot overwrite existing file\n", f);
+            free(f);
+            return -1;
+        }
+    }
+    int flags;
+    if (r->read_write)
+        flags = O_RDWR | O_CREAT;
+    else if (r->input)
+        flags = O_RDONLY;
+    else
+        flags = O_WRONLY | O_CREAT | (r->append ? O_APPEND : O_TRUNC);
+    int fd = open(f, flags, 0666);
     if (fd < 0) {
         fprintf(stderr, "crush: %s: %s\n", f, strerror(errno));
         free(f);
@@ -133,129 +396,235 @@ static int open_redirect(const Redir *r) {
         fprintf(stderr, "[trace] dup2(%d, %d) %d%s %s\n", fd, r->fd,
                 r->fd, r->input ? "<" : r->append ? ">>" : ">", f);
     free(f);
-    /* When a standard fd was closed, open() lands directly on the
-     * target: dup2 would be a no-op and close() would undo it. */
-    if (fd != r->fd) {
-        if (dup2(fd, r->fd) < 0) {
-            fprintf(stderr, "crush: dup2(%d, %d): %s\n", fd, r->fd,
-                    strerror(errno));
-            close(fd);
-            return -1;
-        }
-        close(fd);
-    }
-    return 0;
+    int rc = redir_dup_to(fd, r->fd, "dup2");
+    if (rc == 0 && r->dup_word && r->both)
+        rc = redir_dup_to(r->fd, STDERR_FILENO, "dup2");
+    if (fd != r->fd) close(fd);
+    return rc;
 }
 
-int apply_redirects(const Command *cmd) {
-    for (int i = 0; i < cmd->nredirs; i++) {
-        const Redir *r = &cmd->redirs[i];
+static int apply_redir_heredoc(const Redir *r) {
+    char *text = NULL;
+    if (r->herestring) {
+        char *word = NULL;
+        if (expand_one_ex(r->file, &word, NULL) < 0)
+            return -1;
+        StrBuf b = {0};
+        sb_puts(&b, word);
+        sb_putc(&b, '\n');
+        free(word);
+        text = sb_steal(&b);
+    } else {
+        if (expand_heredoc(r->body ? r->body : "", r->expand_body,
+                           &text) < 0)
+            return -1;
+    }
+    /* Unlinked temporary file: no pipe-buffer deadlock, and
+     * the command can seek or re-read its stdin. */
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    char *tmpl = path_join(tmpdir, "crush-heredoc-XXXXXX");
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        fprintf(stderr, "crush: here-doc: %s\n", strerror(errno));
+        free(tmpl);
+        free(text);
+        return -1;
+    }
+    unlink(tmpl);
+    free(tmpl);
+    size_t len = strlen(text);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, text + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "crush: here-doc: %s\n",
+                    strerror(errno));
+            close(fd);
+            free(text);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    free(text);
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        fprintf(stderr, "crush: here-doc: %s\n", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (g_trace)
+        fprintf(stderr, "[trace] dup2(%d, %d) %d<<EOF\n", fd, r->fd,
+                r->fd);
+    int rc = redir_dup_to(fd, r->fd, "dup2");
+    if (fd != r->fd) close(fd);
+    return rc;
+}
+
+static int apply_redirs_ex(const Redir *redirs, int n,
+                           int *subst_status, int *had_subst) {
+    int dummy_ss = 0, dummy_hs = 0;
+    if (!subst_status) subst_status = &dummy_ss;
+    if (!had_subst) had_subst = &dummy_hs;
+    for (int i = 0; i < n; i++) {
+        const Redir *r = &redirs[i];
+        int rc = 0;
         switch (r->kind) {
         case REDIR_FILE:
-            if (open_redirect(r) < 0)
-                return -1;
+            rc = apply_redir_file(r, subst_status, had_subst);
             break;
         case REDIR_DUP:
             if (g_trace)
                 fprintf(stderr, "[trace] dup2(%d, %d) %d>&%d\n",
                         r->from_fd, r->fd, r->fd, r->from_fd);
-            if (r->from_fd != r->fd && dup2(r->from_fd, r->fd) < 0) {
-                fprintf(stderr, "crush: %d>&%d: %s\n", r->fd, r->from_fd,
-                        strerror(errno));
-                return -1;
+            if (r->from_fd != r->fd &&
+                dup2(r->from_fd, r->fd) < 0) {
+                fprintf(stderr, "crush: %d>&%d: %s\n", r->fd,
+                        r->from_fd, strerror(errno));
+                rc = -1;
             }
             break;
         case REDIR_CLOSE:
             if (g_trace)
-                fprintf(stderr, "[trace] close(%d) %d>&-\n", r->fd, r->fd);
+                fprintf(stderr, "[trace] close(%d) %d>&-\n",
+                        r->fd, r->fd);
             close(r->fd);
             break;
+        case REDIR_HEREDOC:
+            rc = apply_redir_heredoc(r);
+            break;
         }
+        if (rc < 0) return -1;
     }
     return 0;
 }
 
-static int has_redirects(const Command *c) {
-    return c->nredirs > 0;
+int apply_redirs(const Redir *redirs, int n) {
+    return apply_redirs_ex(redirs, n, NULL, NULL);
 }
 
-/*
- * Save/restore every fd a command's redirections touch, for running
- * a lone builtin (or a redirect-only command) in the shell process.
- * Saved copies live at fds >= 10 (F_DUPFD_CLOEXEC): plain dup()
- * would land on a closed standard fd and corrupt the restore, and
- * CLOEXEC keeps the copies out of any child the builtin spawns.
- */
-typedef struct {
-    int fd;     /* descriptor being saved */
-    int saved;  /* copy at >= 10, or -1 when fd was closed */
-} SavedFd;
-
-static SavedFd *save_redir_fds(const Command *cmd, int *out_n) {
-    SavedFd *list = NULL;
-    int n = 0, cap = 0;
-    /* Saved copies must not land on a descriptor that is itself a
-     * redirection target yet to be saved. */
-    int min_saved = 10;
-    for (int i = 0; i < cmd->nredirs; i++)
-        if (cmd->redirs[i].fd >= min_saved)
-            min_saved = cmd->redirs[i].fd + 1;
-    for (int i = 0; i < cmd->nredirs; i++) {
-        int fd = cmd->redirs[i].fd;
-        int seen = 0;
-        for (int k = 0; k < n; k++)
-            if (list[k].fd == fd)
-                seen = 1;
-        if (seen)
-            continue;
-        if (n + 1 > cap) {
-            cap = cap ? cap * 2 : 4;
-            list = xrealloc(list, sizeof(SavedFd) * (size_t)cap);
-        }
-        list[n].fd = fd;
-        list[n].saved = fcntl(fd, F_DUPFD_CLOEXEC, min_saved);
-        n++;
-    }
-    *out_n = n;
-    return list;
+/* Apply redirections under save/restore around a body of work
+ * is open-coded at each call site (the work differs); these
+ * two helpers cover the common bracket. */
+static SavedFds *redir_begin(const Node *node, int *ok) {
+    fflush(NULL);
+    SavedFds *saved = save_redir_fds(node->redirs, node->nredirs);
+    *ok = apply_redirs(node->redirs, node->nredirs) == 0;
+    return saved;
 }
 
-static void restore_redir_fds(SavedFd *list, int n) {
-    for (int i = 0; i < n; i++) {
-        if (list[i].saved >= 0) {
-            dup2(list[i].saved, list[i].fd);
-            close(list[i].saved);
-        } else {
-            close(list[i].fd); /* was closed before: close it again */
-        }
-    }
-    free(list);
+static int redir_end(SavedFds *saved, int status) {
+    if (fflush(NULL) != 0 && status == 0)
+        status = 1;
+    clearerr(stdout);
+    clearerr(stderr);
+    restore_redir_fds(saved);
+    return status;
 }
 
 /* ------------------------------------------------------------------ */
-/* Assignments: VAR=value [VAR=value ...] [command ...]                */
+/* External command replacement (exec)                                 */
+/* ------------------------------------------------------------------ */
+
+/* A file execve() rejects with ENOEXEC is run as a crush
+ * script in this process, which then exits with its status:
+ * the process was being replaced either way. Never returns. */
+static void exec_enoexec_script(const char *path, char **argv,
+                                int argc) {
+    trap_reset_for_subshell();
+    pos_push(path, argc > 1 ? argv + 1 : NULL, argc - 1);
+    int status = run_script_file(path);
+    if (g_should_exit) status = g_exit_code;
+    subshell_exit(status);
+}
+
+int crush_exec_replace(char **argv, int argc) {
+    const char *name = argv[0];
+    fflush(NULL);
+    if (g_trace)
+        fprintf(stderr, "[trace] execvp(\"%s\")\n", name);
+    if (!*name) {
+        fprintf(stderr, "crush: : command not found\n");
+        return CRUSH_EXIT_NOT_FOUND;
+    }
+    if (strchr(name, '/')) {
+        execve(name, argv, environ);
+        int e = errno;
+        if (e == ENOEXEC && access(name, R_OK) == 0)
+            exec_enoexec_script(name, argv, argc);
+        fprintf(stderr, "crush: %s: %s\n", name,
+                e == ENOENT ? "command not found" : strerror(e));
+        return e == ENOENT ? CRUSH_EXIT_NOT_FOUND
+                           : CRUSH_EXIT_NOT_EXECUTABLE;
+    }
+    /* Search $PATH from the variable table, so an unexported
+     * PATH assignment still steers command lookup. */
+    const char *path = var_get("PATH");
+    if (!path) path = "/bin:/usr/bin";
+    char *copy = xstrdup(path);
+    int saw_eacces = 0;
+    for (char *dir = copy; dir;) {
+        char *colon = strchr(dir, ':');
+        if (colon) *colon = '\0';
+        char *candidate = path_join(*dir ? dir : ".", name);
+        execve(candidate, argv, environ);
+        int e = errno;
+        if (e == ENOEXEC && access(candidate, R_OK) == 0) {
+            free(copy);
+            exec_enoexec_script(candidate, argv, argc);
+        }
+        if (e != ENOENT && e != ENOTDIR)
+            saw_eacces = 1;
+        free(candidate);
+        dir = colon ? colon + 1 : NULL;
+    }
+    free(copy);
+    if (saw_eacces) {
+        fprintf(stderr, "crush: %s: permission denied\n", name);
+        return CRUSH_EXIT_NOT_EXECUTABLE;
+    }
+    char *suggestion = did_you_mean(name);
+    if (suggestion) {
+        fprintf(stderr,
+                "crush: %s: command not found \u2014 did "
+                "you mean '%s'?\n",
+                name, suggestion);
+        free(suggestion);
+    } else {
+        fprintf(stderr, "crush: %s: command not found\n", name);
+    }
+    return CRUSH_EXIT_NOT_FOUND;
+}
+
+/* ------------------------------------------------------------------ */
+/* Simple commands                                                     */
 /*                                                                     */
-/* Values are expanded left to right, each seeing the previous       */
-/* assignments (bash semantics), but command words and redirection   */
-/* targets expand against the environment as it was before the       */
-/* assignments. So preparation expands argv first, then expands      */
-/* assignment values with temporary setenv()s, then restores the     */
-/* environment; the caller re-applies the assignments where they     */
-/* belong (persistently, around a builtin, or in the child).         */
+/* Preparation expands command words first (against the variables    */
+/* as they were), then assignment values left to right, each         */
+/* seeing the previous assignments through a temporary var_set()      */
+/* that is restored afterwards. The caller then applies the          */
+/* assignments where they belong: persistently for a special         */
+/* builtin, a function call or an assignment-only command,           */
+/* temporarily around a regular builtin, and exported into the        */
+/* child environment for an external command.                        */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
     char *name;
     char *value;
-    char *old;      /* previous value, when had_old */
-    int had_old;
+    VarState saved;
+    int saved_valid;
 } Assign;
 
 typedef struct {
-    StrVec argv;    /* expanded command words (assignments removed) */
+    StrVec argv;
     Assign *assigns;
     int nassigns;
     int cap;
+    int had_subst;
+    int subst_status;
+    int error;
+    int readonly_error;
 } Prepared;
 
 static int assignment_name_len(const char *raw) {
@@ -270,206 +639,824 @@ static int assignment_name_len(const char *raw) {
     return raw[i] == '=' ? i : 0;
 }
 
-static void apply_assign_env(const Prepared *pr) {
-    for (int i = 0; i < pr->nassigns; i++)
-        setenv(pr->assigns[i].name, pr->assigns[i].value, 1);
-}
-
-static void restore_assign_env(const Prepared *pr) {
-    for (int i = pr->nassigns - 1; i >= 0; i--) {
-        if (pr->assigns[i].had_old)
-            setenv(pr->assigns[i].name, pr->assigns[i].old, 1);
-        else
-            unsetenv(pr->assigns[i].name);
+static void prepared_free(Prepared *pr) {
+    sv_free(&pr->argv);
+    for (int i = 0; i < pr->nassigns; i++) {
+        free(pr->assigns[i].name);
+        free(pr->assigns[i].value);
+        if (pr->assigns[i].saved_valid)
+            var_state_free(&pr->assigns[i].saved);
     }
+    free(pr->assigns);
+    memset(pr, 0, sizeof(*pr));
 }
 
-static void prepare_command(const Command *cmd, Prepared *pr) {
+static void prepare_simple(const Node *node, Prepared *pr) {
     memset(pr, 0, sizeof(*pr));
+    const Command *cmd = &node->u.cmd;
     int first = 0;
-    while (first < cmd->argc && assignment_name_len(cmd->argv[first]) > 0)
+    while (first < cmd->argc &&
+           assignment_name_len(cmd->argv[first]) > 0)
         first++;
-    expand_words(cmd->argv + first, cmd->argc - first, &pr->argv);
+    ExpandResult result = {0};
+    if (expand_words_ex(cmd->argv + first, cmd->argc - first,
+                        EXPAND_GLOB | EXPAND_SPLIT, &result) < 0) {
+        pr->error = 1;
+        expand_result_free(&result);
+        return;
+    }
+    pr->argv = result.fields;
+    pr->had_subst = result.had_subst;
+    pr->subst_status = result.subst_status;
 
-    for (int i = 0; i < first; i++) {
+    for (int i = 0; i < first && !pr->error; i++) {
         int nlen = assignment_name_len(cmd->argv[i]);
         if (pr->nassigns + 1 > pr->cap) {
             pr->cap = pr->cap ? pr->cap * 2 : 4;
             pr->assigns = xrealloc(pr->assigns,
                                    sizeof(Assign) * (size_t)pr->cap);
         }
-        Assign *a = &pr->assigns[pr->nassigns++];
+        Assign *a = &pr->assigns[pr->nassigns];
+        memset(a, 0, sizeof(*a));
         a->name = xstrndup(cmd->argv[i], (size_t)nlen);
-        a->value = expand_value(cmd->argv[i] + nlen + 1);
-        const char *old = getenv(a->name);
-        a->had_old = old != NULL;
-        a->old = old ? xstrdup(old) : NULL;
-        setenv(a->name, a->value, 1);   /* visible to the next value */
+        int ss = -1;
+        if (expand_value_ex(cmd->argv[i] + nlen + 1, &a->value,
+                            &ss) < 0) {
+            pr->nassigns++; /* so the name is freed */
+            pr->error = 1;
+            break;
+        }
+        pr->nassigns++;
+        if (ss >= 0) {
+            pr->had_subst = 1;
+            pr->subst_status = ss;
+        }
+        /* Visible to the next assignment value, then restored. */
+        var_save(a->name, &a->saved);
+        a->saved_valid = 1;
+        if (var_set(a->name, a->value) < 0) {
+            fprintf(stderr, "crush: %s: readonly variable\n",
+                    a->name);
+            pr->error = 1;
+            pr->readonly_error = 1;
+        }
     }
-    restore_assign_env(pr);
+    /* Undo the temporary assignments, in reverse order. */
+    for (int i = pr->nassigns - 1; i >= 0; i--) {
+        if (pr->assigns[i].saved_valid) {
+            var_restore(pr->assigns[i].name,
+                        &pr->assigns[i].saved);
+            pr->assigns[i].saved_valid = 0;
+        }
+    }
 }
 
-static void free_prepared(Prepared *prep, int n) {
-    for (int i = 0; i < n; i++) {
-        sv_free(&prep[i].argv);
-        for (int k = 0; k < prep[i].nassigns; k++) {
-            free(prep[i].assigns[k].name);
-            free(prep[i].assigns[k].value);
-            free(prep[i].assigns[k].old);
+/* Apply prefix assignments. persist: leave them in effect.
+ * exported: put them in the environment (external child).
+ * Temporary application saves state for restore_assigns(). */
+static void apply_assigns(Prepared *pr, int persist, int exported) {
+    for (int i = 0; i < pr->nassigns; i++) {
+        Assign *a = &pr->assigns[i];
+        if (!persist) {
+            var_save(a->name, &a->saved);
+            a->saved_valid = 1;
         }
-        free(prep[i].assigns);
+        if (exported)
+            var_export(a->name, a->value);
+        else
+            var_set(a->name, a->value);
     }
-    free(prep);
 }
 
-/* Reconstruct the pipeline's own text for the job table, so a
- * background job is labelled with its pipeline, not the whole line
- * it happened to share with `;` neighbours. Raw words keep their
- * original quoting. */
-static char *pipeline_label(Pipeline *p, const char *fallback) {
-    StrBuf b = {0};
-    for (int i = 0; i < p->n; i++) {
-        Command *c = &p->cmds[i];
-        if (i) sb_puts(&b, " | ");
-        for (int k = 0; k < c->argc; k++) {
-            if (k) sb_putc(&b, ' ');
-            sb_puts(&b, c->argv[k]);
-        }
-        for (int k = 0; k < c->nredirs; k++) {
-            const Redir *r = &c->redirs[k];
-            if (r->kind == REDIR_FILE)
-                sb_printf(&b, " %d%s %s", r->fd,
-                          r->input ? "<" : r->append ? ">>" : ">",
-                          r->file);
-            else if (r->kind == REDIR_DUP)
-                sb_printf(&b, " %d>&%d", r->fd, r->from_fd);
-            else
-                sb_printf(&b, " %d>&-", r->fd);
+static void restore_assigns(Prepared *pr) {
+    for (int i = pr->nassigns - 1; i >= 0; i--) {
+        if (pr->assigns[i].saved_valid) {
+            var_restore(pr->assigns[i].name,
+                        &pr->assigns[i].saved);
+            pr->assigns[i].saved_valid = 0;
         }
     }
-    if (b.len == 0) {
-        sb_free(&b);
-        return xstrdup(fallback ? fallback : "");
-    }
-    return sb_steal(&b);
+}
+
+/* The literal command name as written, when the first
+ * non-assignment word is a plain word (for special-builtin
+ * error handling before expansion succeeds). Borrowed. */
+static const char *raw_command_name(const Node *node) {
+    const Command *cmd = &node->u.cmd;
+    int i = 0;
+    while (i < cmd->argc && assignment_name_len(cmd->argv[i]) > 0)
+        i++;
+    if (i >= cmd->argc) return NULL;
+    const char *raw = cmd->argv[i];
+    if (strpbrk(raw, "$'\"\\`~*?["))
+        return NULL;
+    return raw;
 }
 
 /* ------------------------------------------------------------------ */
-/* Pipeline execution                                                  */
+/* Function calls                                                      */
 /* ------------------------------------------------------------------ */
 
-static void child_reset_signals(void) {
-    signal(SIGINT, SIG_DFL);
-    signal(SIGQUIT, SIG_DFL);
-    signal(SIGTSTP, SIG_DFL);
-    signal(SIGTTIN, SIG_DFL);
-    signal(SIGTTOU, SIG_DFL);
-    signal(SIGCHLD, SIG_DFL);
-    /* SIGPIPE/SIGALRM may be ignored in the parent environment;
-     * pipelines and the timeout prefix need the defaults. */
-    signal(SIGPIPE, SIG_DFL);
-    signal(SIGALRM, SIG_DFL);
-    signal(SIGWINCH, SIG_DFL); /* the editor's handler is ours alone */
-    /* The interactive shell handles SIGTERM/SIGHUP itself (save
-     * history, then exit); children must get the defaults, or a
-     * TERM aimed at them would run the shell's handler in the
-     * child and be swallowed. */
-    signal(SIGTERM, SIG_DFL);
-    signal(SIGHUP, SIG_DFL);
-    sigset_t empty;
-    sigemptyset(&empty);
-    sigprocmask(SIG_SETMASK, &empty, NULL);
+static int call_function(const char *name, char **argv, int argc,
+                         ExecCtx ctx) {
+    ShellFunction *fn = function_get(name);
+    if (!fn) return 127;
+    if (g_function_depth >= CRUSH_MAX_FUNCTION_DEPTH) {
+        fprintf(stderr,
+                "crush: %s: function call nesting too deep\n", name);
+        return 1;
+    }
+    /* Clone body and definition redirections: the function may
+     * redefine or unset itself while running. */
+    Node *body = node_clone(fn->body);
+    Redir *redirs = redirs_clone(fn->redirs, fn->nredirs);
+    int nredirs = fn->nredirs;
+
+    pos_push(NULL, argc > 1 ? argv + 1 : NULL, argc - 1);
+    int frame = var_local_frame_begin();
+    /* A function body is not inside the caller's loops:
+     * break/continue there must not unwind a caller loop
+     * (dash/bash), though loops inside the body work normally. */
+    int saved_loop_depth = g_loop_depth;
+    g_loop_depth = 0;
+    g_function_depth++;
+    int status;
+    fflush(NULL);
+    SavedFds *saved = save_redir_fds(redirs, nredirs);
+    if (apply_redirs(redirs, nredirs) < 0) {
+        status = 1;
+    } else {
+        status = exec_node(body, ctx);
+    }
+    status = redir_end(saved, status);
+    if (g_flow == FLOW_RETURN) {
+        status = g_flow_status;
+        flow_clear();
+    }
+    g_function_depth--;
+    g_loop_depth = saved_loop_depth;
+    var_local_frame_end(frame);
+    pos_pop();
+    redirs_free(redirs, nredirs);
+    free_node(body);
+    return status;
 }
 
-int exec_pipeline(Pipeline *p, const char *cmdline) {
-    if (p->n == 0) return g_last_status;
+/* ------------------------------------------------------------------ */
+/* Forking one foreground child and waiting for it                     */
+/* ------------------------------------------------------------------ */
 
-    Prepared *prep = xmalloc(sizeof(Prepared) * (size_t)p->n);
-    for (int i = 0; i < p->n; i++) prepare_command(&p->cmds[i], &prep[i]);
+/* Wait for a lone foreground child, giving it the terminal
+ * under job control and registering it as a stopped job when
+ * Ctrl-Z stops it. */
+static int wait_foreground(pid_t pid, pid_t pgid, const char *label) {
+    int jobctl = crush_job_control_enabled();
+    if (jobctl && pgid > 0) crush_terminal_give(pgid);
+    int raw = -1, stop_sig = 0;
+    int status = crush_wait_pid_raw(pid, &raw, &stop_sig);
+    if (jobctl) crush_terminal_reclaim();
+    if (stop_sig) {
+        int id = jobs_add_pipeline_ex(&pid, 1, pgid, label, 0, &raw);
+        Job *job = jobs_find(id);
+        if (job) jobs_notify_stopped(job);
+        status = 128 + stop_sig;
+    }
+    return status;
+}
 
-    /* Lone foreground command that must run in the shell process:
-     * assignments only (persist), redirect-only, or a builtin —
-     * with redirections applied under save/restore of the touched
-     * fds so `cd /tmp >log` still changes the shell's directory. */
-    if (p->n == 1 && !p->background) {
-        Command *c = &p->cmds[0];
-        Prepared *pr = &prep[0];
-        if (pr->argv.len == 0) {
-            int rc = 0;
-            if (has_redirects(c)) {
-                int nsaved = 0;
-                fflush(NULL);
-                SavedFd *saved = save_redir_fds(c, &nsaved);
-                if (apply_redirects(c) < 0) rc = 1;
-                fflush(NULL);
-                restore_redir_fds(saved, nsaved);
+/* Run an external command (or the timeout prefix target) by
+ * forking from the shell process. The child applies the
+ * redirections and exported prefix assignments, then either
+ * execs argv or, when timeout_secs >= 0, arms the alarm and
+ * runs the resolved target in the child. */
+static int exec_simple(const Node *node, ExecCtx ctx, int in_child);
+static int run_resolved_in_child(Prepared *pr, char **argv, int argc,
+                                 ExecCtx ctx, int skip_function);
+
+static int fork_and_run(const Node *node, Prepared *pr,
+                        char **argv, int argc, ExecCtx ctx,
+                        long timeout_secs) {
+    char *label = node_label(node);
+    int jobctl = crush_job_control_enabled();
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("crush: fork");
+        free(label);
+        return 1;
+    }
+    if (pid == 0) {
+        child_reset_signals();
+        if (jobctl) setpgid(0, 0);
+        if (apply_redirs(node->redirs, node->nredirs) < 0)
+            _exit(1);
+        if (timeout_secs >= 0) {
+            trap_reset_for_subshell();
+            g_subshell_depth++;
+            apply_assigns(pr, 1, 0);
+            if (timeout_secs > 0)
+                alarm(timeout_secs > 86400
+                          ? 86400u
+                          : (unsigned)timeout_secs);
+            int status = run_resolved_in_child(pr, argv, argc, ctx, 0);
+            if (g_flow != FLOW_NONE) status = g_flow_status;
+            if (g_should_exit) status = g_exit_code;
+            subshell_exit(status);
+        }
+        apply_assigns(pr, 1, 1); /* into the child environment */
+        int status = crush_exec_replace(argv, argc);
+        fflush(NULL);
+        _exit(status & 0xFF);
+    }
+    if (g_trace) fprintf(stderr, "[trace] fork() -> %d\n", (int)pid);
+    pid_t pgid = 0;
+    if (jobctl) {
+        pgid = pid;
+        setpgid(pid, pgid);
+    }
+    int status = wait_foreground(pid, pgid, label);
+    free(label);
+    return status;
+}
+
+/* Resolve and run a command inside an already-forked child
+ * (pipeline stage, timeout target): special builtin, function
+ * (unless skipped), regular builtin, external. Prefix
+ * assignments and redirections are the caller's job, except
+ * that external execution exports the assignments first. */
+static int run_resolved_in_child(Prepared *pr, char **argv, int argc,
+                                 ExecCtx ctx, int skip_function) {
+    const char *name = argv[0];
+    if (strcmp(name, "exec") == 0) {
+        int i = 1;
+        if (i < argc && strcmp(argv[i], "--") == 0) i++;
+        if (i >= argc) return 0;
+        apply_assigns(pr, 1, 1);
+        return crush_exec_replace(argv + i, argc - i);
+    }
+    if (is_special_builtin(name) || is_builtin(name)) {
+        if (!skip_function && !is_special_builtin(name) &&
+            function_get(name))
+            return call_function(name, argv, argc, ctx);
+        if (strcmp(name, "env") == 0)
+            apply_assigns(pr, 1, 1);
+        int saved_exempt = crush_errexit_exempt;
+        crush_errexit_exempt = ctx.errexit_exempt;
+        int status = run_builtin(argv, argc);
+        crush_errexit_exempt = saved_exempt;
+        return status;
+    }
+    if (!skip_function && function_get(name))
+        return call_function(name, argv, argc, ctx);
+    apply_assigns(pr, 1, 1);
+    return crush_exec_replace(argv, argc);
+}
+
+/* Run a builtin with the errexit context visible to
+ * eval/source/trap actions it may run. */
+static int run_builtin_ctx(char **argv, int argc, ExecCtx ctx) {
+    int saved = crush_errexit_exempt;
+    crush_errexit_exempt = ctx.errexit_exempt;
+    int status = run_builtin(argv, argc);
+    crush_errexit_exempt = saved;
+    return status;
+}
+
+static int exec_simple(const Node *node, ExecCtx ctx, int in_child) {
+    Prepared pr;
+    prepare_simple(node, &pr);
+    if (pr.error) {
+        const char *raw = raw_command_name(node);
+        if (raw && is_special_builtin(raw))
+            fatal_special_error(2);
+        else if (!raw && pr.readonly_error)
+            fatal_special_error(2);
+        prepared_free(&pr);
+        return 1;
+    }
+
+    /* xtrace: after expansion, before redirections. The `set`
+     * command that turns tracing on is not itself traced, and
+     * the one that turns it off is, because the option is read
+     * here, before the command runs. */
+    if (shell_option_get(OPT_XTRACE)) {
+        StrVec trace_argv = {0};
+        for (int i = 0; i < pr.nassigns; i++) {
+            StrBuf b = {0};
+            sb_printf(&b, "%s=%s", pr.assigns[i].name,
+                      pr.assigns[i].value);
+            sv_push(&trace_argv, sb_steal(&b));
+        }
+        for (int i = 0; i < pr.argv.len; i++)
+            sv_push_dup(&trace_argv, pr.argv.items[i]);
+        xtrace_simple(trace_argv.items, trace_argv.len,
+                      node->redirs, node->nredirs);
+        sv_free(&trace_argv);
+    }
+
+    int status;
+    char **argv = pr.argv.items;
+    int argc = pr.argv.len;
+
+    if (argc == 0) {
+        /* Assignment-only / redirection-only. Redirections
+         * apply first: on failure the assignments do not
+         * persist (dash). Status is the last substitution's. */
+        int ss = 0, hs = 0;
+        int ok;
+        fflush(NULL);
+        SavedFds *saved = save_redir_fds(node->redirs,
+                                         node->nredirs);
+        ok = apply_redirs_ex(node->redirs, node->nredirs,
+                             &ss, &hs) == 0;
+        if (!ok) {
+            status = 1;
+        } else {
+            apply_assigns(&pr, 1, 0);
+            status = hs ? ss : pr.had_subst ? pr.subst_status : 0;
+        }
+        status = redir_end(saved, status);
+        prepared_free(&pr);
+        return status;
+    }
+
+    const char *name = argv[0];
+
+    /* Autocd: a lone path-like word naming a directory. */
+    if (!in_child && argc == 1 && pr.nassigns == 0 &&
+        node->nredirs == 0 && node->u.cmd.argc == 1) {
+        const char *raw = node->u.cmd.argv[0];
+        int path_like = strncmp(raw, "./", 2) == 0 ||
+                        strncmp(raw, "../", 3) == 0 ||
+                        raw[0] == '/' || raw[0] == '~' ||
+                        strcmp(raw, "..") == 0 ||
+                        strcmp(raw, "...") == 0;
+        if (path_like && !is_builtin(name) && !function_get(name)) {
+            const char *target = strcmp(raw, "...") == 0
+                                     ? "../.."
+                                     : name;
+            struct stat st;
+            if (stat(target, &st) == 0 && S_ISDIR(st.st_mode)) {
+                status = crush_change_dir("cd", target, 0);
+                prepared_free(&pr);
+                return status;
             }
-            apply_assign_env(pr);   /* persists even if redirect failed */
-            free_prepared(prep, p->n);
-            return rc;
         }
-        /* Autocd: a lone path-like word naming an existing
-         * directory changes into it. A bare name that is also a
-         * command always runs the command (it is not path-like),
-         * and redirections/pipelines/background never autocd. */
-        if (pr->argv.len == 1 && pr->nassigns == 0 &&
-            !has_redirects(c) && c->argc == 1) {
-            const char *raw = c->argv[0];
-            int path_like = strncmp(raw, "./", 2) == 0 ||
-                            strncmp(raw, "../", 3) == 0 ||
-                            raw[0] == '/' || raw[0] == '~' ||
-                            strcmp(raw, "..") == 0 ||
-                            strcmp(raw, "...") == 0;
-            if (path_like && !is_builtin(pr->argv.items[0])) {
-                const char *target = strcmp(raw, "...") == 0
-                                         ? "../.."
-                                         : pr->argv.items[0];
-                struct stat st;
-                if (stat(target, &st) == 0 && S_ISDIR(st.st_mode)) {
-                    int rc = crush_change_dir("cd", target, 0);
-                    free_prepared(prep, p->n);
-                    return rc;
+    }
+
+    /* timeout N cmd... prefix: always in a child, so the alarm
+     * can kill builtins and functions too. */
+    if (strcmp(name, "timeout") == 0 && !function_get(name)) {
+        if (argc < 3) {
+            /* Redirections still apply (the file is created). */
+            int ok;
+            SavedFds *saved = redir_begin(node, &ok);
+            fprintf(stderr, "usage: timeout N cmd...\n");
+            status = redir_end(saved, 1);
+            prepared_free(&pr);
+            return status;
+        }
+        char *end = NULL;
+        long secs = strtol(argv[1], &end, 10);
+        if (end == argv[1] || secs < 0 ||
+            (*end != '\0' && strcmp(end, "s") != 0)) {
+            int ok;
+            SavedFds *saved = redir_begin(node, &ok);
+            fprintf(stderr,
+                    "crush: timeout: invalid duration '%s'\n",
+                    argv[1]);
+            status = redir_end(saved, 1);
+            prepared_free(&pr);
+            return status;
+        }
+        if (in_child) {
+            if (apply_redirs(node->redirs, node->nredirs) < 0) {
+                prepared_free(&pr);
+                return 1;
+            }
+            apply_assigns(&pr, 1, 0);
+            if (secs > 0)
+                alarm(secs > 86400 ? 86400u : (unsigned)secs);
+            status = run_resolved_in_child(&pr, argv + 2, argc - 2,
+                                           ctx, 0);
+        } else {
+            status = fork_and_run(node, &pr, argv + 2, argc - 2,
+                                  ctx, secs);
+        }
+        prepared_free(&pr);
+        return status;
+    }
+
+    /* exec, including `command exec`: redirections are
+     * permanent, assignments persist, and a command replaces
+     * this process. Special-cased before save/restore. */
+    int exec_at = -1;
+    if (strcmp(name, "exec") == 0)
+        exec_at = 1;
+    else if (strcmp(name, "command") == 0 && argc > 1 &&
+             strcmp(argv[1], "exec") == 0)
+        exec_at = 2;
+    if (exec_at >= 0) {
+        int i = exec_at;
+        const char *argv0_override = NULL;
+        int clear_env = 0;
+        while (i < argc) {
+            if (strcmp(argv[i], "--") == 0) { i++; break; }
+            if (strcmp(argv[i], "-c") == 0) { clear_env = 1; i++; }
+            else if (strcmp(argv[i], "-a") == 0 && i + 1 < argc) {
+                argv0_override = argv[i + 1];
+                i += 2;
+            } else if (strcmp(argv[i], "-l") == 0) {
+                i++; /* login shell dash: accepted, argv0 kept */
+            } else break;
+        }
+        apply_assigns(&pr, 1, 1);
+        fflush(NULL);
+        if (apply_redirs(node->redirs, node->nredirs) < 0) {
+            fatal_special_error(2);
+            prepared_free(&pr);
+            return 1;
+        }
+        if (i >= argc) {
+            prepared_free(&pr);
+            return 0;
+        }
+        if (clear_env) {
+            /* Keep the variable table; only the process
+             * environment handed to the new program is empty. */
+            extern char **environ;
+            static char *empty_env[] = {NULL};
+            environ = empty_env;
+        }
+        if (argv0_override) {
+            char *saved0 = argv[i];
+            argv[i] = (char *)argv0_override;
+            status = crush_exec_replace(argv + i, argc - i);
+            argv[i] = saved0;
+        } else {
+            status = crush_exec_replace(argv + i, argc - i);
+        }
+        /* Only reached when the replacement failed. */
+        if (!in_child)
+            fatal_special_error(status);
+        prepared_free(&pr);
+        return status;
+    }
+
+    /* command [-v|-V|-p] name...: skip function lookup. The
+     * -v/-V forms are the builtin's; execution is resolved
+     * here so job control and prefix assignments behave. */
+    if (strcmp(name, "command") == 0 && argc > 1 &&
+        strcmp(argv[1], "-v") != 0 && strcmp(argv[1], "-V") != 0) {
+        int i = 1;
+        int default_path = 0;
+        while (i < argc) {
+            if (strcmp(argv[i], "--") == 0) { i++; break; }
+            if (strcmp(argv[i], "-p") == 0) {
+                default_path = 1;
+                i++;
+            } else break;
+        }
+        if (i < argc) {
+            char **targv = argv + i;
+            int targc = argc - i;
+            const char *tname = targv[0];
+            if (is_special_builtin(tname)) {
+                int ok;
+                SavedFds *saved = redir_begin(node, &ok);
+                if (!ok) {
+                    status = 1;
+                    fatal_special_error(2);
+                } else {
+                    apply_assigns(&pr, 1, 0);
+                    status = run_builtin_ctx(targv, targc, ctx);
+                }
+                status = redir_end(saved, status);
+            } else if (is_builtin(tname)) {
+                int ok;
+                SavedFds *saved = redir_begin(node, &ok);
+                if (!ok) {
+                    status = 1;
+                } else {
+                    apply_assigns(&pr, 0,
+                                  strcmp(tname, "env") == 0);
+                    status = run_builtin_ctx(targv, targc, ctx);
+                    restore_assigns(&pr);
+                }
+                status = redir_end(saved, status);
+            } else if (in_child) {
+                if (apply_redirs(node->redirs, node->nredirs) < 0) {
+                    prepared_free(&pr);
+                    return 1;
+                }
+                if (default_path)
+                    var_export("PATH", "/bin:/usr/bin");
+                apply_assigns(&pr, 1, 1);
+                status = crush_exec_replace(targv, targc);
+            } else {
+                if (default_path) {
+                    /* Temporarily steer the PATH search. */
+                    VarState saved_path;
+                    var_save("PATH", &saved_path);
+                    var_set("PATH", "/bin:/usr/bin");
+                    status = fork_and_run(node, &pr, targv, targc,
+                                          ctx, -1);
+                    var_restore("PATH", &saved_path);
+                } else {
+                    status = fork_and_run(node, &pr, targv, targc,
+                                          ctx, -1);
                 }
             }
+            prepared_free(&pr);
+            return status;
         }
-        if (is_builtin(pr->argv.items[0])) {
-            int rc;
-            int nsaved = 0;
-            SavedFd *saved = NULL;
-            int redir = has_redirects(c);
-            fflush(NULL);
-            if (redir) saved = save_redir_fds(c, &nsaved);
-            if (redir && apply_redirects(c) < 0) {
-                rc = 1;
-            } else {
-                apply_assign_env(pr);
-                rc = run_builtin(pr->argv.items, pr->argv.len);
-                /* A builtin whose output could not be written
-                 * (echo > /dev/full) has not succeeded. */
-                if (fflush(NULL) != 0 && rc == 0)
-                    rc = 1;
-                restore_assign_env(pr);
-            }
-            if (redir) restore_redir_fds(saved, nsaved);
-            free_prepared(prep, p->n);
-            return rc;
-        }
+        /* Bare `command`: falls through to the builtin. */
     }
 
-    char *label = pipeline_label(p, cmdline);
+    if (is_special_builtin(name)) {
+        int ok;
+        SavedFds *saved = redir_begin(node, &ok);
+        if (!ok) {
+            status = 1;
+            fatal_special_error(2);
+        } else {
+            apply_assigns(&pr, 1, 0); /* persist */
+            status = run_builtin_ctx(argv, argc, ctx);
+        }
+        status = redir_end(saved, status);
+        prepared_free(&pr);
+        return status;
+    }
+
+    if (function_get(name)) {
+        int ok;
+        SavedFds *saved = redir_begin(node, &ok);
+        if (!ok) {
+            status = 1;
+        } else {
+            apply_assigns(&pr, 1, 0); /* persist (POSIX) */
+            status = call_function(name, argv, argc, ctx);
+        }
+        status = redir_end(saved, status);
+        prepared_free(&pr);
+        return status;
+    }
+
+    if (is_builtin(name)) {
+        int ok;
+        SavedFds *saved = redir_begin(node, &ok);
+        if (!ok) {
+            status = 1;
+        } else {
+            /* Temporary; exported only for `env`, which is an
+             * external program in POSIX and must see prefix
+             * assignments in its environment. */
+            apply_assigns(&pr, 0, strcmp(name, "env") == 0);
+            status = run_builtin_ctx(argv, argc, ctx);
+            restore_assigns(&pr);
+        }
+        status = redir_end(saved, status);
+        prepared_free(&pr);
+        return status;
+    }
+
+    /* External command. */
+    if (in_child) {
+        if (apply_redirs(node->redirs, node->nredirs) < 0) {
+            prepared_free(&pr);
+            return 1;
+        }
+        apply_assigns(&pr, 1, 1);
+        status = crush_exec_replace(argv, argc);
+        prepared_free(&pr);
+        return status;
+    }
+    status = fork_and_run(node, &pr, argv, argc, ctx, -1);
+    prepared_free(&pr);
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Compound commands                                                   */
+/* ------------------------------------------------------------------ */
+
+static int exec_pipeline_node(const Node *node, ExecCtx ctx,
+                              int background);
+static int exec_andor(const Node *node, ExecCtx ctx);
+
+/* Run a compound body under its redirections (save/restore). */
+typedef int (*CompoundBody)(const Node *node, ExecCtx ctx);
+
+static int exec_compound_redirs(const Node *node, ExecCtx ctx,
+                                CompoundBody body) {
+    if (node->nredirs == 0)
+        return body(node, ctx);
+    int ok;
+    SavedFds *saved = redir_begin(node, &ok);
+    int status = ok ? body(node, ctx) : 1;
+    return redir_end(saved, status);
+}
+
+static int body_if(const Node *node, ExecCtx ctx) {
+    ExecCtx cond_ctx = ctx;
+    cond_ctx.errexit_exempt = 1;
+    int status = exec_node(node->kids[0], cond_ctx);
+    if (g_flow != FLOW_NONE || g_should_exit)
+        return status;
+    if (status == 0)
+        return exec_node(node->kids[1], ctx);
+    if (node->nkids > 2 && node->kids[2])
+        return exec_node(node->kids[2], ctx);
+    return 0;
+}
+
+static int body_while(const Node *node, ExecCtx ctx) {
+    ExecCtx cond_ctx = ctx;
+    cond_ctx.errexit_exempt = 1;
+    int status = 0;
+    g_loop_depth++;
+    for (;;) {
+        int cond = exec_node(node->kids[0], cond_ctx);
+        if (g_flow != FLOW_NONE || g_should_exit) {
+            status = cond;
+            break;
+        }
+        int run = node->until ? cond != 0 : cond == 0;
+        if (!run) break;
+        status = exec_node(node->kids[1], ctx);
+        if (g_should_exit) break;
+        if (g_flow == FLOW_BREAK) {
+            status = g_flow_status;
+            if (g_flow_count > 1) {
+                g_flow_count--;
+                break;
+            }
+            flow_clear();
+            break;
+        }
+        if (g_flow == FLOW_CONTINUE) {
+            status = g_flow_status;
+            if (g_flow_count > 1) {
+                g_flow_count--;
+                break;
+            }
+            flow_clear();
+            continue;
+        }
+        if (g_flow != FLOW_NONE) break; /* return */
+    }
+    g_loop_depth--;
+    return status;
+}
+
+static int body_for(const Node *node, ExecCtx ctx) {
+    StrVec words = {0};
+    if (node->has_words) {
+        ExpandResult result = {0};
+        if (expand_words_ex(node->words, node->nwords,
+                            EXPAND_GLOB | EXPAND_SPLIT,
+                            &result) < 0) {
+            expand_result_free(&result);
+            return 1;
+        }
+        words = result.fields;
+    } else {
+        for (int i = 0; i < pos_count(); i++)
+            sv_push_dup(&words, pos_get(i + 1));
+    }
+    int status = 0;
+    g_loop_depth++;
+    for (int i = 0; i < words.len; i++) {
+        if (var_set(node->name, words.items[i]) < 0) {
+            fprintf(stderr, "crush: %s: readonly variable\n",
+                    node->name);
+            status = 1;
+            break;
+        }
+        status = exec_node(node->kids[0], ctx);
+        if (g_should_exit) break;
+        if (g_flow == FLOW_BREAK) {
+            status = g_flow_status;
+            if (g_flow_count > 1) g_flow_count--;
+            else flow_clear();
+            break;
+        }
+        if (g_flow == FLOW_CONTINUE) {
+            status = g_flow_status;
+            if (g_flow_count > 1) {
+                g_flow_count--;
+                break;
+            }
+            flow_clear();
+            continue;
+        }
+        if (g_flow != FLOW_NONE) break;
+    }
+    g_loop_depth--;
+    sv_free(&words);
+    return status;
+}
+
+static int body_case(const Node *node, ExecCtx ctx) {
+    char *subject = NULL;
+    if (expand_one_ex(node->subject, &subject, NULL) < 0)
+        return 1;
+    int status = 0;
+    int searching = 1;
+    int fallthrough = 0;
+    for (int i = 0; i < node->narms; i++) {
+        const CaseArm *arm = &node->arms[i];
+        int run = fallthrough;
+        fallthrough = 0;
+        if (!run && searching) {
+            for (int k = 0; k < arm->npatterns && !run; k++) {
+                char *pat = NULL;
+                if (expand_pattern(arm->patterns[k], &pat) < 0) {
+                    free(subject);
+                    return 1;
+                }
+                run = pattern_match(pat, subject);
+                free(pat);
+            }
+        }
+        if (!run) continue;
+        searching = 0;
+        status = arm->body ? exec_node(arm->body, ctx) : 0;
+        if (g_flow != FLOW_NONE || g_should_exit)
+            break;
+        if (arm->term == CASE_BREAK)
+            break;
+        if (arm->term == CASE_FALLTHROUGH)
+            fallthrough = 1;
+        else /* CASE_RETEST */
+            searching = 1;
+    }
+    free(subject);
+    return status;
+}
+
+static int body_group(const Node *node, ExecCtx ctx) {
+    return exec_node(node->kids[0], ctx);
+}
+
+/* ( ... ): fork a subshell. Traps reset (ignored ones stay),
+ * $$ still reports the parent shell, exit/flow stay inside. */
+static int exec_subshell(const Node *node, ExecCtx ctx) {
+    char *label = node_label(node);
     int jobctl = crush_job_control_enabled();
-    pid_t *pids = xmalloc(sizeof(pid_t) * (size_t)p->n);
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("crush: fork");
+        free(label);
+        return 1;
+    }
+    if (pid == 0) {
+        child_reset_signals();
+        if (jobctl) setpgid(0, 0);
+        trap_reset_for_subshell();
+        g_subshell_depth++;
+        if (apply_redirs(node->redirs, node->nredirs) < 0)
+            _exit(1);
+        int status = exec_node(node->kids[0], ctx);
+        if (g_flow != FLOW_NONE) status = g_flow_status;
+        if (g_should_exit) status = g_exit_code;
+        subshell_exit(status);
+    }
+    if (g_trace) fprintf(stderr, "[trace] fork() -> %d\n", (int)pid);
+    pid_t pgid = 0;
+    if (jobctl) {
+        pgid = pid;
+        setpgid(pid, pgid);
+    }
+    int status = wait_foreground(pid, pgid, label);
+    free(label);
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pipelines                                                           */
+/* ------------------------------------------------------------------ */
+
+/* Multi-stage or background pipeline: fork per stage. A simple
+ * stage prepares and resolves in its child, so expansion side
+ * effects stay in the stage's subshell; a compound stage runs
+ * the interpreter there. */
+static int exec_pipeline_forked(const Node *node, ExecCtx ctx,
+                                int background) {
+    int n = node->nkids;
+    char *label = node_label(node);
+    int jobctl = crush_job_control_enabled();
+    pid_t *pids = xmalloc(sizeof(pid_t) * (size_t)n);
     int npids = 0;
     pid_t pgid = 0;
     int prev_read = -1;
     int spawn_failed = 0;
 
-    fflush(NULL);   /* no duplicated stdio buffers in children */
-    for (int i = 0; i < p->n; i++) {
-        int pipefd[2] = { -1, -1 };
-        if (i < p->n - 1) {
-            /* CLOEXEC: stages must not inherit each other's pipe
-             * ends across exec (dup2 to 0/1 clears it there). */
+    fflush(NULL);
+    for (int i = 0; i < n; i++) {
+        int pipefd[2] = {-1, -1};
+        if (i < n - 1) {
             if (pipe2(pipefd, O_CLOEXEC) < 0) {
                 perror("crush: pipe");
                 spawn_failed = 1;
@@ -482,24 +1469,25 @@ int exec_pipeline(Pipeline *p, const char *cmdline) {
         pid_t pid = fork();
         if (pid < 0) {
             perror("crush: fork");
-            if (pipefd[0] >= 0) { close(pipefd[0]); close(pipefd[1]); }
+            if (pipefd[0] >= 0) {
+                close(pipefd[0]);
+                close(pipefd[1]);
+            }
             spawn_failed = 1;
             break;
         }
         if (pid == 0) {
-            /* ---- child ---- */
             child_reset_signals();
-            if (jobctl) setpgid(0, pgid);   /* pgid 0: new group */
-            /* Close the read end we do not use first: with a
-             * standard fd closed it may sit on 0 or 1, and closing
-             * it after wiring would undo the wiring. */
+            if (jobctl) setpgid(0, pgid);
+            trap_reset_for_subshell();
+            g_subshell_depth++;
             if (pipefd[0] != -1) close(pipefd[0]);
             if (prev_read != -1) {
                 if (g_trace)
                     fprintf(stderr, "[trace] dup2(%d, 0) pipe\n",
                             prev_read);
                 if (prev_read == STDIN_FILENO)
-                    fcntl(prev_read, F_SETFD, 0); /* drop CLOEXEC */
+                    fcntl(prev_read, F_SETFD, 0);
                 else {
                     dup2(prev_read, STDIN_FILENO);
                     close(prev_read);
@@ -510,75 +1498,28 @@ int exec_pipeline(Pipeline *p, const char *cmdline) {
                     fprintf(stderr, "[trace] dup2(%d, 1) pipe\n",
                             pipefd[1]);
                 if (pipefd[1] == STDOUT_FILENO)
-                    fcntl(pipefd[1], F_SETFD, 0); /* drop CLOEXEC */
+                    fcntl(pipefd[1], F_SETFD, 0);
                 else {
                     dup2(pipefd[1], STDOUT_FILENO);
                     close(pipefd[1]);
                 }
             }
-            if (apply_redirects(&p->cmds[i]) < 0) _exit(1);
-            apply_assign_env(&prep[i]);
-            if (prep[i].argv.len == 0) _exit(0);
-
-            char **argv = prep[i].argv.items;
-            int argc = prep[i].argv.len;
-
-            /* timeout N[s] cmd... prefix */
-            if (strcmp(argv[0], "timeout") == 0) {
-                if (argc < 3) {
-                    fprintf(stderr, "usage: timeout N cmd...\n");
-                    _exit(1);
-                }
-                char *end = NULL;
-                long secs = strtol(argv[1], &end, 10);
-                if (end == argv[1] || secs < 0 ||
-                    (*end != '\0' && strcmp(end, "s") != 0)) {
-                    fprintf(stderr,
-                            "crush: timeout: invalid duration '%s'\n",
-                            argv[1]);
-                    _exit(1);
-                }
-                if (secs > 0)
-                    alarm(secs > 86400 ? 86400u : (unsigned)secs);
-                argv += 2;
-                argc -= 2;
-            }
-            if (is_builtin(argv[0])) {
-                int rc = run_builtin(argv, argc);
-                if (fflush(NULL) != 0 && rc == 0)
-                    rc = 1; /* output could not be written */
-                _exit(rc);
-            }
-            if (g_trace)
-                fprintf(stderr, "[trace] execvp(\"%s\")\n", argv[0]);
-            execvp(argv[0], argv);
-            int e = errno;
-            if (e == ENOENT && !strchr(argv[0], '/')) {
-                char *suggestion = did_you_mean(argv[0]);
-                if (suggestion) {
-                    fprintf(stderr,
-                            "crush: %s: command not found \u2014 did "
-                            "you mean '%s'?\n",
-                            argv[0], suggestion);
-                    free(suggestion);
-                } else {
-                    fprintf(stderr, "crush: %s: command not found\n",
-                            argv[0]);
-                }
-            } else {
-                fprintf(stderr, "crush: %s: %s\n", argv[0],
-                        e == ENOENT ? "command not found"
-                                    : strerror(e));
-            }
-            _exit(e == ENOENT ? CRUSH_EXIT_NOT_FOUND
-                              : CRUSH_EXIT_NOT_EXECUTABLE);
+            const Node *stage = node->kids[i];
+            int status;
+            if (stage->kind == NODE_SIMPLE)
+                status = exec_simple(stage, ctx, 1);
+            else
+                status = exec_node(stage, ctx);
+            if (g_flow != FLOW_NONE) status = g_flow_status;
+            if (g_should_exit) status = g_exit_code;
+            subshell_exit(status);
         }
-        /* ---- parent ---- */
-        if (g_trace) fprintf(stderr, "[trace] fork() -> %d\n", (int)pid);
+        if (g_trace)
+            fprintf(stderr, "[trace] fork() -> %d\n", (int)pid);
         pids[npids++] = pid;
         if (jobctl) {
             if (npids == 1) pgid = pid;
-            setpgid(pid, pgid);   /* race with child's own setpgid is ok */
+            setpgid(pid, pgid);
             if (g_trace)
                 fprintf(stderr, "[trace] setpgid(%d, %d)\n",
                         (int)pid, (int)pgid);
@@ -589,10 +1530,8 @@ int exec_pipeline(Pipeline *p, const char *cmdline) {
     }
     if (prev_read != -1) close(prev_read);
 
-    int rc;
+    int status;
     if (spawn_failed) {
-        /* Do not leave half a pipeline running (or stopped and
-         * untracked): kill what was spawned and wait for it all. */
         for (int i = 0; i < npids; i++) {
             kill(pids[i], SIGKILL);
             kill(pids[i], SIGCONT);
@@ -602,18 +1541,20 @@ int exec_pipeline(Pipeline *p, const char *cmdline) {
             do {
                 ss = 0;
                 crush_wait_pid_raw(pids[i], NULL, &ss);
-                if (ss) { /* stopped despite SIGKILL+SIGCONT: retry */
+                if (ss) {
                     kill(pids[i], SIGKILL);
                     kill(pids[i], SIGCONT);
                 }
             } while (ss);
         }
-        rc = 1;
-    } else if (p->background) {
-        int id = jobs_add_pipeline_ex(pids, npids, pgid, label, 1, NULL);
-        printf("[%d] %d\n", id, (int)pids[npids - 1]);
-        fflush(stdout);
-        rc = 0;
+        status = 1;
+    } else if (background) {
+        int id = jobs_add_pipeline_ex(pids, npids, pgid, label,
+                                      1, NULL);
+        if (g_interactive)
+            fprintf(stderr, "[%d] %d\n", id,
+                    (int)pids[npids - 1]);
+        status = 0;
     } else {
         if (jobctl) crush_terminal_give(pgid);
         int *raws = xmalloc(sizeof(int) * (size_t)npids);
@@ -631,181 +1572,388 @@ int exec_pipeline(Pipeline *p, const char *cmdline) {
             if (st != 0) pipefail_status = st;
             if (i == npids - 1) last_status = st;
         }
-        if (g_pipefail && !any_stopped)
+        if (shell_option_get(OPT_PIPEFAIL) && !any_stopped)
             last_status = pipefail_status;
         if (jobctl) crush_terminal_reclaim();
         if (any_stopped) {
-            /* Ctrl-Z (or SIGSTOP): the pipeline becomes a stopped
-             * job instead of hanging the shell. */
-            int id = jobs_add_pipeline_ex(pids, npids, pgid, label, 0,
-                                          raws);
+            int id = jobs_add_pipeline_ex(pids, npids, pgid,
+                                          label, 0, raws);
             Job *job = jobs_find(id);
             if (job) jobs_notify_stopped(job);
-            rc = 128 + (stop_sig ? stop_sig : SIGTSTP);
+            status = 128 + (stop_sig ? stop_sig : SIGTSTP);
         } else {
-            rc = last_status;
+            status = last_status;
         }
         free(raws);
     }
-
     free(label);
     free(pids);
-    free_prepared(prep, p->n);
-    return rc;
+    return status;
+}
+
+static int exec_pipeline_node(const Node *node, ExecCtx ctx,
+                              int background) {
+    ExecCtx stage_ctx = ctx;
+    if (node->negate)
+        stage_ctx.errexit_exempt = 1;
+    int status;
+    if (node->nkids == 1 && !background) {
+        /* Lone foreground pipeline runs in the shell process,
+         * so builtins, functions and compounds change state.
+         * A lone external command forks inside exec_simple. */
+        status = exec_node(node->kids[0], stage_ctx);
+    } else {
+        status = exec_pipeline_forked(node, stage_ctx, background);
+    }
+    if (node->negate && !background)
+        status = status == 0;
+    g_last_status = status;
+    if (!background) {
+        trap_run_pending();
+        /* The trap action preserved $?; restore ours. */
+        g_last_status = status;
+        if (!g_should_exit && g_flow == FLOW_NONE)
+            errexit_check(status, stage_ctx);
+    }
+    return status;
 }
 
 /* ------------------------------------------------------------------ */
-/* Whole lines and script files                                        */
+/* And-or lists and lists                                              */
 /* ------------------------------------------------------------------ */
 
-static int run_one_line(const char *line) {
-    int bad = lex_line_incomplete(line);
-    if (bad) {
-        char c = line[bad - 1];
-        if (c == '\'' || c == '"')
-            fprintf(stderr,
-                    "crush: syntax error at column %d: unterminated quote\n",
-                    bad);
-        else if (c == '\\')
-            fprintf(stderr,
-                    "crush: syntax error at column %d: trailing backslash\n",
-                    bad);
-        else
-            fprintf(stderr,
-                    "crush: syntax error at column %d: incomplete command "
-                    "(operator needs a right-hand side)\n", bad);
-        g_last_status = CRUSH_EXIT_SYNTAX;
-        return CRUSH_EXIT_SYNTAX;
+static int exec_andor_foreground(const Node *node, ExecCtx ctx) {
+    int status = g_last_status;
+    for (int i = 0; i < node->nkids; i++) {
+        if (i > 0) {
+            ListOp op = node->ops[i - 1];
+            if (op == OP_AND && status != 0) continue;
+            if (op == OP_OR && status == 0) continue;
+            trap_run_pending();
+            g_last_status = status;
+            if (g_should_exit || g_flow != FLOW_NONE)
+                break;
+        }
+        ExecCtx pctx = ctx;
+        if (i < node->nkids - 1)
+            pctx.errexit_exempt = 1; /* non-final pipeline */
+        status = exec_pipeline_node(node->kids[i], pctx, 0);
+        if (g_should_exit || g_flow != FLOW_NONE)
+            break;
     }
+    return status;
+}
 
-    char *work = alias_expand_line(line);
+static int exec_andor(const Node *node, ExecCtx ctx) {
+    if (!node->background)
+        return exec_andor_foreground(node, ctx);
+    if (node->nkids == 1) {
+        /* Background simple pipeline: stage pids register
+         * directly with the job table. */
+        return exec_pipeline_node(node->kids[0], ctx, 1);
+    }
+    /* a && b & : one child shell runs the whole list. */
+    char *label = node_label(node);
+    int jobctl = crush_job_control_enabled();
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("crush: fork");
+        free(label);
+        g_last_status = 1;
+        return 1;
+    }
+    if (pid == 0) {
+        child_reset_signals();
+        if (jobctl) setpgid(0, 0);
+        trap_reset_for_subshell();
+        g_subshell_depth++;
+        int status = exec_andor_foreground(node, ctx);
+        if (g_flow != FLOW_NONE) status = g_flow_status;
+        if (g_should_exit) status = g_exit_code;
+        subshell_exit(status);
+    }
+    if (g_trace) fprintf(stderr, "[trace] fork() -> %d\n", (int)pid);
+    pid_t pgid = 0;
+    if (jobctl) {
+        pgid = pid;
+        setpgid(pid, pgid);
+    }
+    int id = jobs_add_pipeline_ex(&pid, 1, pgid, label, 1, NULL);
+    if (g_interactive)
+        fprintf(stderr, "[%d] %d\n", id, (int)pid);
+    free(label);
+    g_last_status = 0;
+    return 0;
+}
+
+static int exec_list(const Node *node, ExecCtx ctx) {
+    int status = g_last_status;
+    for (int i = 0; i < node->nkids; i++) {
+        trap_run_pending();
+        g_last_status = status;
+        if (g_should_exit || g_flow != FLOW_NONE)
+            break;
+        status = exec_node(node->kids[i], ctx);
+        g_last_status = status;
+        if (g_should_exit || g_flow != FLOW_NONE)
+            break;
+    }
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* exec_node                                                           */
+/* ------------------------------------------------------------------ */
+
+int exec_node(const Node *node, ExecCtx ctx) {
+    if (!node) return g_last_status;
+    /* set -n / crush -n: commands are read and parsed (syntax
+     * errors still report) but not executed. Interactive
+     * shells ignore it, as in bash, so it cannot brick a REPL. */
+    if (!g_interactive && shell_option_get(OPT_NOEXEC))
+        return g_last_status;
+    int saved_line = g_current_line;
+    int saved_exempt = crush_errexit_exempt;
+    if (node->line > 0) g_current_line = node->line;
+    crush_errexit_exempt = ctx.errexit_exempt;
+    int status;
+    switch (node->kind) {
+    case NODE_LIST:
+        status = exec_list(node, ctx);
+        break;
+    case NODE_ANDOR:
+        status = exec_andor(node, ctx);
+        break;
+    case NODE_PIPELINE:
+        status = exec_pipeline_node(node, ctx, 0);
+        break;
+    case NODE_SIMPLE:
+        status = exec_simple(node, ctx, 0);
+        g_last_status = status;
+        break;
+    case NODE_IF:
+        status = exec_compound_redirs(node, ctx, body_if);
+        g_last_status = status;
+        break;
+    case NODE_WHILE:
+        status = exec_compound_redirs(node, ctx, body_while);
+        g_last_status = status;
+        break;
+    case NODE_FOR:
+        status = exec_compound_redirs(node, ctx, body_for);
+        g_last_status = status;
+        break;
+    case NODE_CASE:
+        status = exec_compound_redirs(node, ctx, body_case);
+        g_last_status = status;
+        break;
+    case NODE_GROUP:
+        if (node->subshell)
+            status = exec_subshell(node, ctx);
+        else
+            status = exec_compound_redirs(node, ctx, body_group);
+        g_last_status = status;
+        break;
+    case NODE_FUNCDEF:
+        if (shell_option_get(OPT_XTRACE)) {
+            StrBuf b = {0};
+            sb_printf(&b, "%s()", node->name);
+            char *label = sb_steal(&b);
+            char *trace_argv[] = {label, NULL};
+            xtrace_simple(trace_argv, 1, node->redirs,
+                          node->nredirs);
+            free(label);
+        }
+        status = function_define(node->name, node->kids[0],
+                                 node->redirs, node->nredirs);
+        g_last_status = status;
+        break;
+    default:
+        status = 1;
+        break;
+    }
+    crush_errexit_exempt = saved_exempt;
+    g_current_line = saved_line;
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Whole programs, command substitution, scripts                       */
+/* ------------------------------------------------------------------ */
+
+int run_line(const char *text) {
+    char *work = alias_expand_line(text);
     int ntok = 0;
-    Token *toks = lex_line(work, &ntok);
-    List list;
-    if (parse_list(toks, ntok, &list) < 0) {
-        free_list(&list);      /* partial tree, per parser.h contract */
+    Token *toks = lex_program(work, &ntok);
+    Node *root = NULL;
+    ParseError err;
+    memset(&err, 0, sizeof(err));
+    if (parse_program(toks, ntok, work, &root, &err) < 0) {
         free_tokens(toks, ntok);
         free(work);
+        if (err.line > 1)
+            fprintf(stderr, "crush: line %d: %s\n", err.line,
+                    err.message);
+        else if (err.col > 0)
+            fprintf(stderr, "crush: %s (column %d)\n",
+                    err.message, err.col);
+        else
+            fprintf(stderr, "crush: %s\n", err.message);
         g_last_status = CRUSH_EXIT_SYNTAX;
         return CRUSH_EXIT_SYNTAX;
     }
     free_tokens(toks, ntok);
-
-    int rc = g_last_status;
-    for (int i = 0; i < list.n; i++) {
-        if (i > 0) {
-            if (list.ops[i - 1] == OP_AND && rc != 0) continue;
-            if (list.ops[i - 1] == OP_OR && rc == 0) continue;
-        }
-        rc = exec_pipeline(&list.pipes[i], work);
-        g_last_status = rc;
-        if (g_should_exit) break;
-    }
-    free_list(&list);
+    ExecCtx ctx;
+    ctx.errexit_exempt = crush_errexit_exempt;
+    int status = exec_node(root, ctx);
+    free_node(root);
     free(work);
-    return rc;
+    g_last_status = status;
+    return status;
 }
 
-int run_line(const char *line) {
-    if (!strchr(line, '\n')) return run_one_line(line);
-
-    /* Embedded newlines (a multi-line -c string): run each logical
-     * line in turn. Newlines inside quotes stay in the segment, and
-     * a backslash-newline does not split. */
-    int rc = g_last_status;
-    const char *seg = line;
-    char quote = 0;
-    for (const char *p = line; ; p++) {
-        char c = *p;
-        if (quote) {
-            if (quote == '"' && c == '\\' && p[1]) { p++; continue; }
-            if (c == quote) quote = 0;
-            if (c == '\0') break;
-            continue;
-        }
-        if (c == '\'' || c == '"') { quote = c; continue; }
-        if (c == '\\' && p[1]) { p++; continue; }
-        if (c == '\n') {
-            /* Do not split after a pending operator: "false &&\n
-             * echo x" is one logical line, not two. */
-            char *so_far = xstrndup(seg, (size_t)(p - seg));
-            int incomplete = lex_line_incomplete(so_far);
-            free(so_far);
-            if (incomplete) continue;
-        }
-        if (c == '\n' || c == '\0') {
-            char *segment = xstrndup(seg, (size_t)(p - seg));
-            rc = run_one_line(segment);
-            free(segment);
-            if (g_should_exit || c == '\0') break;
-            seg = p + 1;
-        }
+int exec_capture(const char *text, char **out) {
+    int pipefd[2];
+    if (pipe2(pipefd, O_CLOEXEC) < 0) {
+        *out = xstrdup("");
+        return 1;
     }
-    return rc;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        *out = xstrdup("");
+        return 1;
+    }
+    if (pid == 0) {
+        child_reset_signals();
+        trap_reset_for_subshell();
+        g_subshell_depth++;
+        close(pipefd[0]);
+        if (pipefd[1] != STDOUT_FILENO) {
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+        } else {
+            fcntl(pipefd[1], F_SETFD, 0);
+        }
+        int status = run_line(text);
+        if (g_flow != FLOW_NONE) status = g_flow_status;
+        if (g_should_exit) status = g_exit_code;
+        subshell_exit(status);
+    }
+    close(pipefd[1]);
+    StrBuf b = {0};
+    char buf[4096];
+    for (;;) {
+        ssize_t n = read(pipefd[0], buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        sb_putn(&b, buf, (size_t)n);
+    }
+    close(pipefd[0]);
+    int status = crush_wait_pid(pid, NULL);
+    /* Strip trailing newlines only. */
+    while (b.len > 0 && b.buf[b.len - 1] == '\n')
+        b.buf[--b.len] = '\0';
+    *out = sb_steal(&b);
+    return status;
 }
 
-static int run_script_stream_inner(FILE *f) {
+/* Execute programs from a stream, accumulating physical lines
+ * until lex_line_incomplete() says each program is complete,
+ * then running it before reading further -- so output
+ * interleaves and a script may read its own stdin. */
+static int run_script_stream_inner(FILE *f, int sourced) {
     char *line = NULL;
     size_t cap = 0;
     ssize_t len;
-    StrBuf logical = {0};
+    StrBuf program = {0};
     int have = 0;
-    int rc = g_last_status;
+    int status = g_last_status;
 
     while ((len = getline(&line, &cap, f)) > 0) {
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
-            line[--len] = '\0';
-        if (!have) {
-            sb_puts(&logical, line);
-            have = 1;
-        } else if (logical.len > 0 &&
-                   logical.buf[logical.len - 1] == '\\' &&
-                   lex_line_incomplete(logical.buf) == (int)logical.len) {
-            logical.buf[--logical.len] = '\0';   /* line continuation */
-            sb_puts(&logical, line);
-        } else {
-            sb_putc(&logical, '\n');
-            sb_puts(&logical, line);
+        if (shell_option_get(OPT_VERBOSE)) {
+            fputs(line, stderr);
+            if (len == 0 || line[len - 1] != '\n')
+                fputc('\n', stderr);
+            fflush(stderr);
         }
-        if (lex_line_incomplete(logical.buf)) continue;
-        rc = run_line(logical.buf);
-        sb_free(&logical);
+        int had_newline = len > 0 && line[len - 1] == '\n';
+        while (len > 0 &&
+               (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        if (have)
+            sb_putc(&program, '\n');
+        sb_puts(&program, line);
+        have = 1;
+        if (lex_line_incomplete(program.buf ? program.buf : ""))
+            continue;
+        status = run_line(program.buf ? program.buf : "");
+        sb_free(&program);
         have = 0;
-        if (g_should_exit) break;
+        if (g_should_exit)
+            break;
+        if (g_flow == FLOW_RETURN) {
+            if (sourced) {
+                status = g_flow_status;
+                flow_clear();
+            }
+            break;
+        }
+        if (g_flow != FLOW_NONE)
+            break;
+        (void)had_newline;
     }
-    if (have) {
-        /* Incomplete at EOF: run_line reports the syntax error. */
-        rc = run_line(logical.buf);
-        sb_free(&logical);
+    if (have && !g_should_exit && g_flow == FLOW_NONE) {
+        /* Still incomplete at EOF: run_line reports the
+         * syntax error with status 2. */
+        status = run_line(program.buf ? program.buf : "");
+        if (g_flow == FLOW_RETURN && sourced) {
+            status = g_flow_status;
+            flow_clear();
+        }
     }
+    sb_free(&program);
     free(line);
-    return rc;
+    return status;
 }
 
-int run_script_stream(FILE *f) {
-    /* A script that sources itself (directly or in a cycle) must
-     * fail with a message, not recurse until the stack gives out.
-     * crush_in_script doubles as the nesting depth. */
+int run_script_stream_ex(FILE *f, int sourced) {
     if (crush_in_script >= 32) {
         fprintf(stderr, "crush: script nesting too deep "
                         "(source cycle?)\n");
         return 1;
     }
     crush_in_script++;
-    int rc = run_script_stream_inner(f);
+    if (sourced) crush_source_depth++;
+    int status = run_script_stream_inner(f, sourced);
+    if (sourced) crush_source_depth--;
     crush_in_script--;
-    return rc;
+    return status;
 }
 
-int run_script_file(const char *path) {
-    /* "e" = O_CLOEXEC: commands the script runs must not inherit
-     * the script's own descriptor. */
+int run_script_stream(FILE *f) {
+    return run_script_stream_ex(f, 0);
+}
+
+int run_script_file_ex(const char *path, int sourced) {
+    /* "e" = O_CLOEXEC: commands the script runs must not
+     * inherit the script's own descriptor. */
     FILE *f = fopen(path, "re");
     if (!f) {
         fprintf(stderr, "crush: %s: %s\n", path, strerror(errno));
         return 1;
     }
-    int rc = run_script_stream(f);
+    int status = run_script_stream_ex(f, sourced);
     fclose(f);
-    return rc;
+    return status;
+}
+
+int run_script_file(const char *path) {
+    return run_script_file_ex(path, 0);
 }

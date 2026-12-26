@@ -26,6 +26,18 @@
  *    executable on $PATH. A command word containing quotes, `$`,
  *    globs or escapes cannot be judged statically and is COMMAND,
  *    never INVALID.
+ *  - POSIX reserved words in command position (`if`/`then`/`elif`/
+ *    `else`/`fi`, `for`/`while`/`until`/`do`/`done`, `case`/`esac`,
+ *    `function`, `{`, `}`, `!`, and `in` after `for NAME` /
+ *    `case WORD`) are KEYWORD, never INVALID; the word after an
+ *    opener (`if`, `then`, `do`, `{`, `!`, …) is again in command
+ *    position. The same word in argument position (`echo if`) is
+ *    plain, exactly as POSIX only reserves it in command position.
+ *    `name()` in command position is a function definition and
+ *    reads as COMMAND. Planned POSIX builtins (`return`, `break`,
+ *    `continue`, `local`, `trap`, `eval`, `exec`, `shift`,
+ *    `getopts`) read as BUILTIN even before the core registers
+ *    them in builtin_names, so they never flash INVALID.
  *  - `VAR=value` before the command is ASSIGNMENT (the whole word;
  *    a `$` inside the value still gets a VARIABLE sub-span).
  *  - Argument words starting with `-` (length > 1) are OPTION;
@@ -36,7 +48,10 @@
  *    `.`/`~` are stat'ed, to bound the per-keystroke cost.
  *  - Inside any word: single/double-quoted regions (quotes
  *    included, unterminated runs to end of line) are STRING;
- *    `$VAR`, `${...}`, `$?`, `$$`, `$!`, `$#`, `$@`, `$*`, `$0`..`$9`
+ *    `$VAR`, `${...}` (nesting honoured), `$(...)` command
+ *    substitution and `$((...))` arithmetic (balanced parentheses),
+ *    backtick substitution, `$?`, `$$`, `$!`, `$#`, `$@`, `$*`,
+ *    `$0`..`$9`
  *    are VARIABLE, inside double quotes and unquoted but never
  *    inside single quotes; a backslash escape outside single
  *    quotes is ESCAPE. Sub-spans replace the enclosing word's
@@ -58,7 +73,9 @@
  *
  * Colours derive from the live theme so highlighting follows the
  * prompt instead of fighting it (highlight_class_escape()):
- * COMMAND/BUILTIN use g_cfg.color_ok (builtin bold), ALIAS
+ * COMMAND/BUILTIN use g_cfg.color_ok (builtin bold), KEYWORD is
+ * bold g_cfg.color_cwd (structural, like OPERATOR but heavier),
+ * ALIAS
  * g_cfg.color_git, INVALID g_cfg.color_err with underline, STRING
  * g_cfg.color_time, VARIABLE g_cfg.color_user, OPERATOR and
  * REDIRECTION g_cfg.color_cwd (redirection bold), OPTION dim,
@@ -86,7 +103,10 @@ typedef enum {
     HIGHLIGHT_REDIRECTION, /**< >, >>, <, 2>&1, &>file, ... */
     HIGHLIGHT_ASSIGNMENT,  /**< VAR=value before the command. */
     HIGHLIGHT_PATH,      /**< Argument naming an existing path. */
-    HIGHLIGHT_COMMENT    /**< # comment to end of line. */
+    HIGHLIGHT_COMMENT,   /**< # comment to end of line. */
+    HIGHLIGHT_KEYWORD    /**< POSIX reserved word in command
+                              position: if/then/fi, for/do/done,
+                              case/esac, {, }, !, in, function. */
 } HighlightClass;
 
 /** @brief Optional, filesystem-touching checks for highlight_line(). */

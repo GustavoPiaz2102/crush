@@ -1062,7 +1062,8 @@ static void export_ls_colors(void)
 {
     if (!g_cfg.export_ls_colors || !config_colors_enabled())
         return;
-    const char *current = getenv("LS_COLORS");
+    const char *current = var_get("LS_COLORS");
+    if (!current) current = getenv("LS_COLORS");
     if (current && !(generated_ls_colors &&
                      strcmp(current, generated_ls_colors) == 0))
         return; /* the user's own LS_COLORS wins */
@@ -1114,7 +1115,7 @@ static void export_ls_colors(void)
         pdf, doc, doc, code, code, code, code, code, code, code,
         code);
     char *value = sb_steal(&b);
-    setenv("LS_COLORS", value, 1);
+    var_export("LS_COLORS", value);
     free(generated_ls_colors);
     generated_ls_colors = value;
 }
