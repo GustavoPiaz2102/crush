@@ -41,6 +41,14 @@ make
 make install PREFIX=$HOME/.local   # or sudo make install
 ```
 
+On Debian/Ubuntu, add the apt repository (amd64 + arm64):
+
+```sh
+curl -fsSL https://crush.servercontrol.dev.br/crush.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/crush.gpg
+echo "deb [signed-by=/usr/share/keyrings/crush.gpg] https://crush.servercontrol.dev.br stable main" | sudo tee /etc/apt/sources.list.d/crush.list
+sudo apt update && sudo apt install crush
+```
+
 On Arch, there's a ready `PKGBUILD` in
 [packaging/aur/](packaging/aur/) (the AUR package is on its way):
 
