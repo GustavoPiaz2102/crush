@@ -1550,21 +1550,24 @@ int complete_line(const char *line, int cursor, Completion *out)
             complete_specs(case_specs, word, &cands);
             for (int i = 0; i < cands.len; i++)
                 cands.items[i].kind = COMPLETION_KEYWORD;
-        } else if (cmd && ((strcmp(cmd, "for") == 0 && arg_idx == 1) ||
-                           strcmp(cmd, "case") == 0 ||
-                           strcmp(cmd, "function") == 0 ||
-                           strcmp(cmd, "return") == 0 ||
-                           strcmp(cmd, "break") == 0 ||
-                           strcmp(cmd, "continue") == 0 ||
-                           strcmp(cmd, "shift") == 0 ||
-                           strcmp(cmd, "getopts") == 0 ||
-                           strcmp(cmd, "trap") == 0 ||
+        } else if (cmd && ((cmd_is(cmd, "for") && arg_idx == 1) ||
+                           cmd_is(cmd, "case") ||
+                           cmd_is(cmd, "function") ||
+                           cmd_is(cmd, "return") ||
+                           cmd_is(cmd, "break") ||
+                           cmd_is(cmd, "continue") ||
+                           cmd_is(cmd, "shift") ||
+                           cmd_is(cmd, "getopts") ||
+                           cmd_is(cmd, "trap") ||
                            strcmp(cmd, "fi") == 0 ||
                            strcmp(cmd, "done") == 0 ||
                            strcmp(cmd, "esac") == 0 ||
                            strcmp(cmd, "}") == 0)) {
             /* A name, a number, a pattern or nothing at all goes
-             * here — offering file names would only mislead. */
+             * here — offering file names would only mislead.
+             * Context words are recognised smart-case like the
+             * branches above (TRAP/FOR offer no files either);
+             * the syntax closers fi/done/esac/} stay exact-case. */
             (void)0;
         } else if (cmd && cmd_is(cmd, "history") && arg_idx == 1) {
             static const Spec hist_specs[] = {

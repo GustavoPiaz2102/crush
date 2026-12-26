@@ -794,6 +794,19 @@ def run_cases(work, home, base):
         check("complete: sub/read completes sub/README-sub.txt",
               "sub/README-sub.txt" in chunk, f"chunk: {chunk!r}")
         s.send(b"\x03")
+        # No-file contexts are recognised smart-case too: TRAP's
+        # action and FOR's variable name offer no file names,
+        # exactly like trap/for (README.md must not appear).
+        chunk = s.send(b"TRAP read\t")
+        check("complete: TRAP context offers no files",
+              "README" not in chunk and b"\x07" in s.last_raw,
+              f"chunk: {chunk!r} raw: {s.last_raw!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"FOR read\t")
+        check("complete: FOR context offers no files",
+              "README" not in chunk and b"\x07" in s.last_raw,
+              f"chunk: {chunk!r} raw: {s.last_raw!r}")
+        s.send(b"\x03")
         chunk = s.send(b"cd docs\t")
         check("complete: cd docs completes DocsDir/ only",
               "DocsDir/" in chunk and "docsfile" not in chunk,
