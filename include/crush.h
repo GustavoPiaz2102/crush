@@ -61,7 +61,7 @@
 
 #define CRUSH_NAME "crush"
 #define CRUSH_TAGLINE "C-based · Userland Shell"
-#define CRUSH_VERSION "0.1.0"
+#define CRUSH_VERSION "0.1.1"
 #define CRUSH_VERSION_MAJOR 0
 #define CRUSH_VERSION_MINOR 1
 #define CRUSH_VERSION_PATCH 0
