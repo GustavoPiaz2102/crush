@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <b>crush</b> is a small, fast shell written in C — named after the
-  <code>&lt;3</code> kind of crush, not the smashing kind.
+  <b>crush</b> is a small, fast shell written in C.
+  The name is a crush — <code>&lt;3</code> — not crushing.
 </p>
 
 <p align="center">
