@@ -45,6 +45,30 @@
  * shell-special characters in file names are backslash-escaped so
  * an inserted candidate stays one word.
  *
+ * Matching is smart-case when
+ * `g_cfg.case_insensitive_completion` is on (the default): every
+ * source above also matches the typed prefix case-insensitively
+ * (`GIT` completes `git`, `read` completes `README.md`, `$ho`
+ * completes `$HOME`, `git STAT` completes `git status`), and the
+ * candidate's own casing replaces the typed prefix on insertion.
+ * Exact-case prefix matches rank before case-insensitive-only
+ * ones, alphabetical within each tier; names differing only by
+ * case are distinct candidates, never merged. Directory
+ * components resolve case-insensitively too (`cat SUB/read`
+ * completes `sub/README.md`): a typed directory that exists is
+ * listed as typed without merging case variants, and when
+ * several directories differ only by case all are listed, each
+ * candidate carrying its own directory casing. Context words are
+ * recognised case-insensitively too (`GIT STAT`, `CD app`), while
+ * syntax positions (`if`/`then`/prefix commands) and `-o` stay
+ * exact-case. With the option off, matching is exact-case only.
+ * The common prefix is still the exact-case prefix shared by all
+ * candidates: when candidates differ in case inside the typed
+ * region (`README.md` vs `Readme.txt` from `read`) it is shorter
+ * than the typed word and the editor opens the menu instead of
+ * shrinking the word; a single candidate always completes fully
+ * in its own casing.
+ *
  * Completion honours `g_cfg.completion`: when disabled,
  * complete_line() always reports no candidates, so Tab can never
  * accept or be confused with autosuggestion ghost text
@@ -84,10 +108,13 @@ typedef enum {
  * which resets it to the zero state so it can be reused.
  */
 typedef struct {
-    StrVec candidates;  /**< Owned candidate replacements, sorted,
-                             duplicates removed. Each replaces the
-                             whole word range below, not just the
-                             typed prefix. */
+    StrVec candidates;  /**< Owned candidate replacements, sorted
+                             exact-case matches first, then
+                             case-insensitive ones, alphabetical
+                             within each tier, duplicates removed.
+                             Each replaces the whole word range
+                             below, not just the typed prefix, and
+                             carries the candidate's own casing. */
     int replace_start;  /**< Byte offset in the line where the word
                              being completed starts. */
     int replace_end;    /**< Byte offset just past the word (the

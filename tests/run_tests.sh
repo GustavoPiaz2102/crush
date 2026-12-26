@@ -989,6 +989,8 @@ run_crush -c 'crush doctor; echo rc=$?'
 expect_out_contains "doctor reports config dir" "config dir:"
 expect_out_contains "doctor reports editor features" \
     "editor: autosuggestions on"
+expect_out_contains "doctor reports case-insensitive matching on by default" \
+    "case-insensitive matching on"
 expect_out_contains "doctor reports distro and font" "distro:"
 expect_out_contains "doctor clean config exits 0" "doctor: ok"
 expect_out_contains "doctor clean status" "rc=0"
@@ -1005,6 +1007,26 @@ expect_out_contains "doctor reports chosen font" \
     "font: JetBrainsMono Nerd Font"
 expect_out_contains "doctor reports icon mode" "icons: unicode"
 expect_out_contains "doctor reports detected distro" "distro: arch"
+# Smart-case matching opt-out: flat alias, and the scoped
+# completion.case_insensitive form wins over it. Doctor knows
+# both keys (no unknown-key warning).
+mkdir -p "$TMP/cfg-case"
+printf '{ "case_insensitive_completion": false }\n' \
+    > "$TMP/cfg-case/config.json"
+run_env CRUSH_NO_CONFIG= CRUSH_CONFIG_DIR="$TMP/cfg-case" -- \
+    -c 'crush doctor; echo rc=$?'
+expect_out_contains "case_insensitive_completion:false turns matching off" \
+    "case-insensitive matching off"
+expect_out_contains "doctor knows case_insensitive_completion key" \
+    "doctor: ok"
+printf '{ "case_insensitive_completion": true, "completion": { "case_insensitive": false } }\n' \
+    > "$TMP/cfg-case/config.json"
+run_env CRUSH_NO_CONFIG= CRUSH_CONFIG_DIR="$TMP/cfg-case" -- \
+    -c 'crush doctor; echo rc=$?'
+expect_out_contains "completion.case_insensitive wins over the flat alias" \
+    "case-insensitive matching off"
+expect_out_contains "doctor knows completion.case_insensitive key" \
+    "doctor: ok"
 # Did-you-mean: deterministic fake git on PATH, status stays 127,
 # suggestion on stderr only, paths get no suggestion.
 run_env PATH="$TMP/fakebin:/usr/bin:/bin" -- -c 'gti; echo rc=$?'

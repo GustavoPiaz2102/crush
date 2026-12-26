@@ -1601,7 +1601,8 @@ static const char *const doctor_known_keys[] = {
     "show_git", "duration_over_ms", "colors", "cwd", "git", "ok",
     "error", "user", "host", "time", "ghost", "history", "file",
     "max_entries", "ignore_dups", "jobs", "report_deaths",
-    "completion", "enabled", "editor", "autosuggestions",
+    "completion", "enabled", "case_insensitive",
+    "case_insensitive_completion", "editor", "autosuggestions",
     "syntax_highlighting", "listing", "icons", "listing_colors",
     "builtin_ls", "listing_enabled", "dirs_first", "navigation",
     "navigation_z", "export_ls_colors", "trace", "distro",
@@ -1614,7 +1615,8 @@ static const char *const doctor_known_keys[] = {
 
 static const char *const doctor_bool_keys[] = {
     "show_exit_code", "show_git", "ignore_dups", "report_deaths",
-    "enabled", "autosuggestions", "syntax_highlighting",
+    "enabled", "case_insensitive", "case_insensitive_completion",
+    "autosuggestions", "syntax_highlighting",
     "listing_colors", "builtin_ls", "listing_enabled", "dirs_first",
     "navigation_z", "export_ls_colors", "trace", "terminal_title",
     "z", "integration", "title", "greeting", "greeting_enabled",
@@ -1808,10 +1810,11 @@ static int bi_doctor(void) {
     jobs_reap(0);
     printf("jobs: %d active, %d total\n", jobs_active_count(), g_njobs);
     printf("editor: autosuggestions %s, syntax highlighting %s, "
-           "completion %s\n",
+           "completion %s, case-insensitive matching %s\n",
            g_cfg.autosuggestions ? "on" : "off",
            g_cfg.syntax_highlighting ? "on" : "off",
-           g_cfg.completion ? "on" : "off");
+           g_cfg.completion ? "on" : "off",
+           g_cfg.case_insensitive_completion ? "on" : "off");
     CrushIconMode icons = listing_resolve_icons(g_cfg.listing_icons);
     printf("icons: %s (listing colours %s, builtin ls %s)\n",
            icons == CRUSH_ICONS_NERD ? "nerd"

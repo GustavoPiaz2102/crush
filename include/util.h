@@ -173,6 +173,23 @@ int decode_wait_status(int wait_status);
 int str_starts_with(const char *s, const char *prefix);
 
 /**
+ * @brief Rank a prefix match by case, for smart-case matching.
+ * @param s Candidate string; must not be NULL. Only the first
+ *          strlen(@p prefix) bytes are examined, so @p s need not
+ *          be NUL-terminated within that range (an environment
+ *          entry "NAME=value" can be tested against "na").
+ * @param prefix Typed prefix; must not be NULL.
+ * @return 2 when @p s starts with @p prefix in exactly the typed
+ *         case, 1 when it starts with it only case-insensitively
+ *         (ASCII folding; other bytes must match exactly), and 0
+ *         when it does not start with it at all. An empty prefix
+ *         ranks 2. Completion and autosuggestions sort/filter by
+ *         this rank so exact-case matches always win over
+ *         case-insensitive ones.
+ */
+int str_prefix_case_rank(const char *s, const char *prefix);
+
+/**
  * @brief Join a directory and a file name with exactly one '/'.
  * @param dir Directory part; a trailing '/' is not duplicated.
  * @param name File name part.

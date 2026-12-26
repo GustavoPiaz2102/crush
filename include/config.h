@@ -119,8 +119,16 @@ typedef struct {
     /* jobs (JSON: "jobs": { "report_deaths" }) */
     int report_deaths;     /**< Announce background jobs as they finish. */
 
-    /* completion (JSON: "completion": { "enabled" }) */
+    /* completion (JSON: "completion": { "enabled",
+       "case_insensitive" }; flat alias "case_insensitive_completion") */
     int completion;        /**< Enable Tab completion in the line editor. */
+    int case_insensitive_completion; /**< Smart-case matching for Tab
+                                completion and ghost autosuggestions:
+                                "GIT" completes/suggests "git ...",
+                                exact-case matches rank first and the
+                                candidate's own casing is inserted.
+                                Default on; off restores exact-case
+                                prefix matching everywhere. */
 
     /* line editor (JSON: "editor": { "autosuggestions",
        "syntax_highlighting" }) */

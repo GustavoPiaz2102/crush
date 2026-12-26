@@ -1,4 +1,5 @@
 #include "crush.h"
+#include <ctype.h>
 #include <limits.h>
 #include <pwd.h>
 #include <stdint.h>
@@ -149,6 +150,23 @@ int decode_wait_status(int wait_status) {
 int str_starts_with(const char *s, const char *prefix) {
     size_t n = strlen(prefix);
     return strncmp(s, prefix, n) == 0;
+}
+
+int str_prefix_case_rank(const char *s, const char *prefix) {
+    int exact = 1;
+    for (size_t i = 0; prefix[i]; i++) {
+        if (s[i] != prefix[i]) {
+            exact = 0;
+            /* tolower() in the "C" locale folds ASCII only, so
+             * UTF-8 bytes must match exactly; a NUL in s (the
+             * candidate is shorter than the prefix) never matches
+             * a non-NUL prefix byte. */
+            if (tolower((unsigned char)s[i]) !=
+                tolower((unsigned char)prefix[i]))
+                return 0;
+        }
+    }
+    return exact ? 2 : 1;
 }
 
 char *path_join(const char *dir, const char *name) {

@@ -11,7 +11,9 @@
  * Features layered on the buffer, all display-only until accepted:
  *  - ghost autosuggestions from history (suggest.h): Right / End /
  *    Ctrl-F / Ctrl-E accept the whole suggestion, Alt-Right /
- *    Alt-F accept one word, Esc dismisses, Enter never runs it;
+ *    Alt-F accept one word, Esc dismisses, Enter never runs it.
+ *    Matching is smart-case (GIT suggests git status, shown and
+ *    accepted in the entry's own casing);
  *  - syntax highlighting (highlight.h) on every refresh;
  *  - Ctrl-R incremental reverse history search (substring, then
  *    subsequence/fuzzy), Up/Down prefix search;
@@ -321,7 +323,11 @@ static void kill_save(const char *text, size_t n)
 /* Ghost text + highlighting                                           */
 /* ------------------------------------------------------------------ */
 
-/** Current ghost suffix, or NULL. Display only: never in the buffer. */
+/** Current ghost entry (the whole suggested line, suggest.h), or
+ *  NULL. Display only: never in the buffer until accepted. The
+ *  first e->len bytes are the entry's own casing of the typed
+ *  prefix, which may differ from the buffer for a
+ *  case-insensitive match; the rest is the dim suffix. */
 static char *ed_ghost(Editor *e)
 {
     if (e->continuation || e->search_open || e->menu_open ||
@@ -335,7 +341,7 @@ static char *ed_ghost(Editor *e)
         return NULL;
     if (memchr(e->buf, '\n', e->len) != NULL)
         return NULL;
-    return suggest_ghost_text(e->buf, (int)e->cursor);
+    return suggest_ghost_line(e->buf, (int)e->cursor);
 }
 
 static int highlighting_on(void)
@@ -581,7 +587,14 @@ static void ed_refresh(Editor *e)
         if (cursor_col > width)
             cursor_col = end_col = width;
 
-        char *shown_buf = sanitize_display(e->buf, e->len);
+        /* With a ghost, the suggested entry's own casing of the
+         * typed prefix is what is shown (typing GIT displays git
+         * plus the dim suffix); the buffer itself is untouched
+         * until acceptance. The prefix is the same byte length
+         * as the buffer, so cursor maths is unchanged. */
+        char *ghost = ed_ghost(e);
+        const char *display = ghost ? ghost : e->buf;
+        char *shown_buf = sanitize_display(display, e->len);
         char *rendered = NULL;
         if (highlighting_on() && e->len > 0)
             rendered = highlight_render(
@@ -593,7 +606,7 @@ static void ed_refresh(Editor *e)
             fwrite(shown_buf, 1, e->len, stdout);
         free(rendered);
 
-        char *ghost = ed_ghost(e);
+        const char *suffix = ghost ? ghost + e->len : NULL;
         if (ghost) {
             char code[128];
             config_color_escape(g_cfg.color_ghost ? g_cfg.color_ghost
@@ -602,7 +615,7 @@ static void ed_refresh(Editor *e)
             fputs("\033[2m", stdout); /* dim, whatever the colour */
             if (code[0])
                 fputs(code, stdout);
-            char *shown_ghost = sanitize_display(ghost, strlen(ghost));
+            char *shown_ghost = sanitize_display(suffix, strlen(suffix));
             fputs(shown_ghost, stdout);
             free(shown_ghost);
             fputs("\033[0m", stdout);
@@ -612,7 +625,7 @@ static void ed_refresh(Editor *e)
         simulate(shown_buf, e->len, width, &end_row, &end_col);
         free(shown_buf);
         if (ghost) {
-            char *shown_ghost = sanitize_display(ghost, strlen(ghost));
+            char *shown_ghost = sanitize_display(suffix, strlen(suffix));
             simulate(shown_ghost, strlen(shown_ghost), width,
                      &end_row, &end_col);
             free(shown_ghost);
@@ -938,11 +951,30 @@ static void ed_tab(Editor *e)
         return;
     }
     size_t word_len = (size_t)(e->cursor - c.replace_start);
+    /* The common prefix is worth inserting when it extends the
+     * word, or when it is the same length but fixes the typed
+     * case (GIT -> git, with git/github still to choose between:
+     * the next Tab opens the menu). A shorter common prefix —
+     * candidates that differ in case inside the typed region,
+     * README.md vs Readme.txt from "read" — goes straight to the
+     * menu instead of shrinking the word. */
+    int prefix_helps = 0;
+    if (c.common_prefix) {
+        size_t plen = strlen(c.common_prefix);
+        if (plen > word_len) {
+            prefix_helps = 1;
+        } else if (plen == word_len && word_len > 0) {
+            char *typed = xstrndup(e->buf + c.replace_start, word_len);
+            prefix_helps =
+                str_prefix_case_rank(c.common_prefix, typed) == 1;
+            free(typed);
+        }
+    }
     if (n == 1) {
         insert_candidate(e, &c, c.candidates.items[0]);
         completion_free(&c);
         ed_refresh(e);
-    } else if (c.common_prefix && strlen(c.common_prefix) > word_len) {
+    } else if (prefix_helps) {
         ed_replace_range(e, (size_t)c.replace_start,
                          (size_t)c.replace_end, c.common_prefix);
         ed_edited(e);
@@ -962,20 +994,27 @@ static void ed_tab(Editor *e)
 
 static int accept_ghost(Editor *e, int one_word)
 {
-    char *ghost = ed_ghost(e);
+    char *ghost = ed_ghost(e); /* the whole suggested entry */
     if (!ghost)
         return 0;
-    size_t n = strlen(ghost);
+    /* The suffix past the typed prefix; accepting installs the
+     * entry's own casing for the prefix too, so a
+     * case-insensitive suggestion (GIT -> git status) never
+     * leaves the typed case glued to the suggested remainder. */
+    const char *suffix = ghost + e->len;
+    size_t n = strlen(suffix);
     if (one_word) {
         n = 0;
-        while (ghost[n] == ' ' || ghost[n] == '\t')
+        while (suffix[n] == ' ' || suffix[n] == '\t')
             n++;
-        while (ghost[n] && ghost[n] != ' ' && ghost[n] != '\t')
+        while (suffix[n] && suffix[n] != ' ' && suffix[n] != '\t')
             n++;
         if (n == 0)
-            n = strlen(ghost);
+            n = strlen(suffix);
     }
-    ed_insert(e, ghost, n);
+    char *accepted = xstrndup(ghost, e->len + n);
+    ed_set(e, accepted); /* cursor to the new end */
+    free(accepted);
     free(ghost);
     ed_edited(e);
     return 1;

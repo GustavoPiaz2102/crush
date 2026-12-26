@@ -10,7 +10,10 @@ jobs after `%`, files elsewhere, the selectable completion menu
 (descriptions, git branches, crush subcommands) and candidate
 listing on a second Tab. Also: ghost autosuggestions (Right/End
 accept, Enter never runs the ghost, completion disabled does not
-confuse it), syntax highlighting, Ctrl-R and Up-prefix history
+confuse it), smart-case (case-insensitive) ghost suggestion and
+completion with exact-case matches ranked first and the
+candidate's casing inserted, syntax highlighting, Ctrl-R and
+Up-prefix history
 search, abbreviations, the kill ring, Alt-., native `ls` colours
 and icons on a tty, OSC 7/133 terminal integration, distro/font/
 icon fallbacks, greeting, startup.crush creation/migration/
@@ -201,11 +204,47 @@ def make_fixtures(base):
     for name, content in files.items():
         with open(os.path.join(work, name), "w") as fh:
             fh.write(content)
-    for name in ("zzfake", "zzalpha", "zzalpine"):
+    for name in ("zzfake", "zzalpha", "zzalpine",
+                 "zzcaseZexact", "zzCaseAother"):
         path = os.path.join(work, "bin", name)
         with open(path, "w") as fh:
             fh.write("#!/bin/sh\necho fake-tool-ran\n")
         os.chmod(path, 0o755)
+    # Smart-case completion fixture: exact vs case-insensitive
+    # candidates, names differing only by case, a common prefix
+    # that only fixes case, directories, hidden and executable
+    # files, all away from the other cases' listings.
+    casefix = os.path.join(work, "casefix")
+    for path in (casefix, os.path.join(casefix, "DocsDir"),
+                 os.path.join(casefix, "sub"),
+                 os.path.join(casefix, "AmbDir"),
+                 os.path.join(casefix, "AMBDIR"),
+                 os.path.join(casefix, "ExactDir"),
+                 os.path.join(casefix, "exactdir")):
+        os.makedirs(path, exist_ok=True)
+    case_files = {
+        "README.md": "readme-upper\n",
+        "readme-notes.txt": "readme-lower\n",
+        "MixedCase.txt": "mixed-content\n",
+        "prefixone.txt": "prefix-one\n",
+        "prefixtwo.txt": "prefix-two\n",
+        "SameCase.txt": "same-mixed\n",
+        "SAMECASE.txt": "same-upper\n",
+        "docsfile.txt": "docs-file\n",
+        ".HiddenFile": "hidden-content\n",
+        os.path.join("sub", "README-sub.txt"): "readme-sub\n",
+        os.path.join("AmbDir", "amb-a.txt"): "amb-a\n",
+        os.path.join("AMBDIR", "amb-b.txt"): "amb-b\n",
+        os.path.join("ExactDir", "only-exact.txt"): "only-exact\n",
+        os.path.join("exactdir", "only-ci.txt"): "only-ci\n",
+    }
+    for name, content in case_files.items():
+        with open(os.path.join(casefix, name), "w") as fh:
+            fh.write(content)
+    run_me = os.path.join(casefix, "RunMe.sh")
+    with open(run_me, "w") as fh:
+        fh.write("#!/bin/sh\necho run-me-ran\n")
+    os.chmod(run_me, 0o755)
     # Listing fixture: one of each kind ls colours/icons classify.
     lsfix = os.path.join(work, "lsfix")
     for path in (lsfix, os.path.join(lsfix, "appledir"),
@@ -580,6 +619,283 @@ def run_cases(work, home, base):
               "command not found" in chunk
               and "\ncompletion-ghost-target\n" not in chunk,
               f"chunk: {chunk!r}")
+    finally:
+        s.close()
+
+    # -- smart-case ghost autosuggestions --------------------------------
+    s = Session(work, fresh_dir(base, "home-ghost-case"))
+    try:
+        s.send(b"echo ghost-case-target\r")
+        s.send_each(b"ECH")
+        check("ghost: ECH suggests echo in the entry's casing",
+              b"ech\x1b[0m\x1b[2m\x1b[90mo ghost-case-target"
+              in s.last_raw and b"ECH" not in s.last_raw,
+              f"raw: {s.last_raw!r}")
+        chunk = s.send(b"\x1b[C")  # Right accepts
+        check("ghost: accepting ECH yields echo, not ECH, casing",
+              "echo ghost-case-target" in chunk
+              and "ECH ghost" not in chunk,
+              f"chunk: {chunk!r}")
+        chunk = s.send(b"\r")
+        check("ghost: accepted case-insensitive suggestion runs",
+              "\nghost-case-target\n" in chunk, f"chunk: {chunk!r}")
+        s.send_each(b"EcH")
+        chunk = s.send(b"\x06")  # Ctrl-F accepts like Right
+        check("ghost: mixed-case EcH accepts to echo casing",
+              "echo ghost-case-target" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        s.send(b"echo alpha beta gamma\r")
+        s.send(b"ECHO AL")
+        s.send(b"\x1b[1;3C")  # Alt-Right accepts one word
+        check("ghost: Alt-Right one word keeps candidate casing",
+              b"alpha\x1b[2m\x1b[90m beta gamma" in s.last_raw,
+              f"raw: {s.last_raw!r}")
+        s.send(b"\x03")
+        # Ranking: an older exact-case match beats a newer
+        # case-insensitive one; recency decides within a tier.
+        s.send(b"echo TIER-exact-old\r")
+        s.send(b"echo tier-ci-new\r")
+        s.send_each(b"echo TIER")
+        check("ghost: older exact-case match beats newer insensitive",
+              b"\x1b[2m\x1b[90m-exact-old" in s.last_raw
+              and b"ci-new" not in s.last_raw,
+              f"raw: {s.last_raw!r}")
+        s.send(b"\x03")
+        s.send_each(b"echo tier")
+        check("ghost: exact-case tier wins from the other side too",
+              b"\x1b[2m\x1b[90m-ci-new" in s.last_raw,
+              f"raw: {s.last_raw!r}")
+        s.send(b"\x03")
+    finally:
+        s.close()
+
+    # -- smart-case Tab completion: commands and specs -------------------
+    s = Session(work, fresh_dir(base, "home-complete-case"))
+    try:
+        chunk = s.send(b"ECH\t")
+        check("complete: ECH completes the echo builtin",
+              "echo " in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"case-builtin-ran\r")
+        check("complete: case-completed builtin runs",
+              "case-builtin-ran" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"ZZF\t")
+        check("complete: ZZF completes the PATH executable zzfake",
+              "zzfake" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        s.send(b"alias zzhi='echo alias-case-ran'\r")
+        chunk = s.send(b"ZZH\t")
+        check("complete: ZZH completes the alias zzhi",
+              "zzhi" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"\r")
+        check("complete: case-completed alias runs",
+              "alias-case-ran" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"IF\t")
+        check("complete: IF completes the if keyword",
+              "if " in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        # Exact-case command ranks before a case-insensitive one.
+        s.send(b"zzcase")
+        chunk = s.send(b"\t")
+        check("complete: exact-case command listed before insensitive",
+              "zzcaseZexact" in chunk and "zzCaseAother" in chunk
+              and chunk.index("zzcaseZexact")
+              < chunk.index("zzCaseAother"),
+              f"chunk: {chunk!r}")
+        s.send(b"\x1b")
+        s.send(b"\x03")
+        chunk = s.send(b"git STAT\t")
+        check("complete: git STAT completes the status subcommand",
+              "git status" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"GIT STAT\t")
+        check("complete: GIT context still offers git subcommands",
+              "GIT status" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"crush DOC\t")
+        check("complete: crush DOC completes doctor",
+              "crush doctor" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"kill -term\t")
+        check("complete: kill -term completes -TERM",
+              "kill -TERM" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"set PIPE\t")
+        check("complete: set PIPE completes pipefail",
+              "set pipefail" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"set -o ERR\t")
+        check("complete: set -o ERR completes errexit",
+              "set -o errexit" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"trap 'echo x' int\t")
+        check("complete: trap int completes INT",
+              "trap 'echo x' INT" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"history CLE\t")
+        check("complete: history CLE completes clear",
+              "history clear" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"echo $ho\t")
+        check("complete: $ho completes $HOME",
+              "$HOME" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"\r")
+        check("complete: case-completed variable expands",
+              fresh_dir(base, "home-complete-case") in chunk,
+              f"chunk: {chunk!r}")
+        chunk = s.send(b"export ho\t")
+        check("complete: export ho completes HOME",
+              "export HOME" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        # Variables differing only by case are never merged.
+        s.send(b"export ZZFoo=1; export ZZFOO=2\r")
+        s.send(b"echo $zzfo")
+        chunk = s.send(b"\t")
+        check("complete: $ZZFoo and $ZZFOO both offered, not merged",
+              "$ZZFoo" in chunk and "$ZZFOO" in chunk,
+              f"chunk: {chunk!r}")
+        s.send(b"\x1b")
+        s.send(b"\x03")
+    finally:
+        s.close()
+    gitfix = os.path.join(work, "gitfix")
+    s = Session(gitfix, fresh_dir(base, "home-branch-case"))
+    try:
+        chunk = s.send(b"git checkout FEA\t")
+        check("complete: git checkout FEA completes feature-x",
+              "git checkout feature-x" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+    finally:
+        s.close()
+
+    # -- smart-case Tab completion: paths --------------------------------
+    casefix = os.path.join(work, "casefix")
+    s = Session(casefix, fresh_dir(base, "home-path-case"))
+    try:
+        chunk = s.send(b"cat readm\t")
+        check("complete: readm menu ranks exact readme before README",
+              "readme-notes.txt" in chunk and "README.md" in chunk
+              and chunk.index("readme-notes.txt")
+              < chunk.index("README.md"),
+              f"chunk: {chunk!r}")
+        s.send(b"\x1b[B")  # Down to README.md
+        chunk = s.send(b"\r")  # menu Enter inserts, does not run
+        check("complete: menu inserts README.md in its own casing",
+              "cat README.md" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"\r")
+        check("complete: case-completed path runs",
+              "readme-upper" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"cat MIXED\t")
+        check("complete: MIXED completes MixedCase.txt",
+              "MixedCase.txt" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"\r")
+        check("complete: mixed-case path runs",
+              "mixed-content" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"cat sub/read\t")
+        check("complete: sub/read completes sub/README-sub.txt",
+              "sub/README-sub.txt" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"cd docs\t")
+        check("complete: cd docs completes DocsDir/ only",
+              "DocsDir/" in chunk and "docsfile" not in chunk,
+              f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"CD docs\t")
+        check("complete: CD context still completes directories",
+              "CD DocsDir/" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"./runme\t")
+        check("complete: ./runme completes ./RunMe.sh",
+              "./RunMe.sh" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"\r")
+        check("complete: case-completed executable path runs",
+              "run-me-ran" in chunk, f"chunk: {chunk!r}")
+        # Common prefix that only fixes case: first Tab rewrites
+        # PREFIX to prefix, second Tab opens the menu.
+        s.send(b"cat PREFIX")
+        chunk = s.send(b"\t")
+        check("complete: PREFIX Tab fixes case to the common prefix",
+              "cat prefix" in chunk and "prefixone" not in chunk,
+              f"chunk: {chunk!r}")
+        chunk = s.send(b"\t")
+        check("complete: second Tab lists the prefix candidates",
+              "prefixone.txt" in chunk and "prefixtwo.txt" in chunk,
+              f"chunk: {chunk!r}")
+        s.send(b"\x1b")
+        s.send(b"\x03")
+        # Candidates differing only by case: menu, both listed,
+        # selection inserts the chosen casing.
+        s.send(b"cat samecase")
+        chunk = s.send(b"\t")
+        check("complete: samecase lists both case variants",
+              "SameCase.txt" in chunk and "SAMECASE.txt" in chunk,
+              f"chunk: {chunk!r}")
+        s.send(b"\x1b[B")  # Down: SAMECASE.txt sorts first
+        chunk = s.send(b"\r")
+        check("complete: menu choice keeps its exact casing",
+              "cat SameCase.txt" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"\r")
+        check("complete: chosen case variant is the file that runs",
+              "same-mixed" in chunk, f"chunk: {chunk!r}")
+        # Hidden files still need the dot.
+        s.send(b"cat hid")
+        chunk = s.send(b"\t")
+        check("complete: hidden file not offered without the dot",
+              chunk == "" and b"\x07" in s.last_raw,
+              f"chunk: {chunk!r} raw: {s.last_raw!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"cat .hid\t")
+        check("complete: .hid completes .HiddenFile",
+              ".HiddenFile" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        # Directory components resolve case-insensitively too.
+        chunk = s.send(b"cat SUB/READ\t")
+        check("complete: SUB/READ completes sub/README-sub.txt",
+              "sub/README-sub.txt" in chunk, f"chunk: {chunk!r}")
+        chunk = s.send(b"\r")
+        check("complete: resolved directory path runs",
+              "readme-sub" in chunk, f"chunk: {chunk!r}")
+        s.send(b"cat ambdir/amb")
+        chunk = s.send(b"\t")
+        check("complete: ambiguous case-variant dirs both listed",
+              "amb-a.txt" in chunk and "amb-b.txt" in chunk,
+              f"chunk: {chunk!r}")
+        chunk = s.send(b"\r")  # menu Enter inserts the full path
+        check("complete: ambiguous menu choice keeps directory casing",
+              "cat AMBDIR/amb-b.txt" in chunk, f"chunk: {chunk!r}")
+        s.send(b"\x03")
+        chunk = s.send(b"cat ExactDir/only\t")
+        check("complete: existing typed directory is not merged",
+              "ExactDir/only-exact.txt" in chunk
+              and "only-ci" not in chunk,
+              f"chunk: {chunk!r}")
+        s.send(b"\x03")
+    finally:
+        s.close()
+
+    # -- case_insensitive off: exact-case matching everywhere ------------
+    cfg_case_off = fresh_dir(base, "pty-cfg-case-off")
+    write_file(os.path.join(cfg_case_off, "startup.crush"), "# mine\n")
+    write_file(os.path.join(cfg_case_off, "config.json"),
+               '{ "completion": { "case_insensitive": false } }\n')
+    s = Session(work, fresh_dir(base, "home-case-off"),
+                cfg_env(cfg_case_off))
+    try:
+        s.send(b"echo case-off-target\r")
+        chunk = s.send_each(b"ECH")
+        check("case off: ECH shows no ghost",
+              b"90m" not in s.last_raw
+              and "case-off-target" not in chunk,
+              f"chunk: {chunk!r} raw: {s.last_raw!r}")
+        chunk = s.send(b"\t")
+        check("case off: ECH Tab does not complete echo",
+              chunk == "" and b"\x07" in s.last_raw,
+              f"chunk: {chunk!r} raw: {s.last_raw!r}")
+        s.send(b"\x03")
+        s.send(b"ech")
+        check("case off: exact-case ghost still shows",
+              b"\x1b[2m\x1b[90mo case-off-target" in s.last_raw,
+              f"raw: {s.last_raw!r}")
+        s.send(b"\x03")
     finally:
         s.close()
 
