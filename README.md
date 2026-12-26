@@ -59,7 +59,7 @@ On Arch, add the pacman repository (x86_64), then install:
 
 ```sh
 curl -fsSL https://crush.servercontrol.dev.br/arch/crush-pacman.gpg.key | sudo pacman-key --add -
-sudo pacman-key --lsign-key 8681F8A4F9F11DAEF8823350367E944761DCC1AF
+sudo pacman-key --lsign-key 8E75D3A82AAB79C6EDC9735706E8FC21727EC1C9
 ```
 
 ```ini
