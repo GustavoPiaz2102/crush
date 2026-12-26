@@ -15,6 +15,121 @@
 > there is genuinely not done. User-facing documentation:
 > [REFERENCE.md](REFERENCE.md), [../README.md](../README.md),
 > [ROADMAP.md](ROADMAP.md).
+>
+> Since then, a conformance round against the yash test suite
+> added an explicit **POSIX mode** (`set -o posix`, `--posix`,
+> or invoking the binary as `sh`), described first below; the
+> numbered sections after it remain the original design brief.
+
+## POSIX mode
+
+Plain crush already speaks the POSIX language, with two
+deliberate accents: no field splitting after expansion, and
+crush-only builtins (`z`, `help`, …) shadowing `$PATH`.
+POSIX mode is the overlay that turns those accents off, for
+scripts that expect a strict `sh`:
+
+```sh
+set -o posix        # in a running shell; set +o posix undoes it
+crush --posix script.sh
+crush -o posix -c '...'   # -o name works on the command line too
+ln -s crush sh && ./sh script.sh   # invoked as sh (see below)
+```
+
+### What the overlay changes
+
+Turning POSIX mode on saves the current `wordsplit`,
+`pipefail` and `trace` settings, then forces:
+
+| Option | In POSIX mode | Why |
+|---|---|---|
+| `wordsplit` | on | POSIX field splitting after unquoted expansion, on `$IFS` |
+| `pipefail` | off | a pipeline's status is its last command's (POSIX has no pipefail) |
+| `trace` | off | crush's fork/exec narration is not `sh` behaviour |
+
+`set +o posix` restores the three saved settings, so
+`set -o posix` … `set +o posix` is a clean round trip.
+Explicit changes made while POSIX mode is on still win while
+it lasts — `set -o posix; set -o pipefail` really does enable
+pipefail — but they are discarded when the saved settings are
+restored. `set -o` lists `posix` alongside every other option,
+and `set +o` prints the same list in re-runnable form.
+
+Two more behaviours switch with the overlay:
+
+- **Bare `set`** lists all shell variables (quoted, one per
+  line) followed by all function definitions, as POSIX
+  requires. Outside POSIX mode it keeps the historical crush
+  output: two lines, `trace on|off` and `pipefail on|off`.
+- **Crush-only builtins stop shadowing `$PATH`.** In POSIX
+  mode `history`, `reap`, `help`, `crush`, `trace`, `z`,
+  `prevd`, `nextd`, `dirh`, `disown`, `abbr` and `local`
+  resolve through `$PATH` like any external command — and
+  fail with status 127 when nothing by that name is found.
+  (`local` is the visible casualty: it is a `dash` extension,
+  not POSIX, so strict mode drops it.) POSIX and special
+  builtins are unaffected; `source` still works, as does `.`.
+
+### `IFS`
+
+`IFS` defaults to space, tab and newline. It drives field
+splitting when `wordsplit` (or POSIX mode) is on, `read`'s
+field splitting in every mode, and the join character of
+`"$*"` (first character of `IFS`; empty `IFS` joins with
+nothing and disables splitting; unset `IFS` splits on the
+default whitespace). Outside POSIX mode, field splitting
+stays off no matter what `IFS` holds — `$var` remains one
+word until `set -o wordsplit`.
+
+### Invoked as `sh`
+
+When the basename of `argv[0]` is `sh` — a symlink or copy
+named `sh`, or `-sh` for a login shell — crush starts in
+POSIX mode and leaves its own personality at the door:
+
+- No crush configuration at all: `config.json` and
+  `startup.crush` are neither read nor created, there is no
+  greeting, no crush history, and `config` is just a script
+  name, not the configurator subcommand. The interactive
+  prompt is `$PS1` (expanded), falling back to `$ ` (or `# `
+  for root), instead of the crush prompt.
+- Startup follows POSIX `sh` instead: a login shell
+  (`-sh`, or `-l`/`--login` together with `sh`) reads
+  `/etc/profile` then `$HOME/.profile`; an interactive shell
+  then expands `$ENV` and reads that file. Missing or
+  unreadable files are skipped silently. Non-interactive,
+  non-login `sh` reads neither.
+- `IFS` is not imported from the environment in `sh` mode;
+  it starts at the default whitespace value.
+
+By contrast, `crush --posix` and `set -o posix` only flip
+the overlay in an otherwise normal crush: configuration and
+startup still apply as usual (use `--no-config` to skip
+them), and `-l`/`--login` on a shell invoked as `crush` does
+not read any profile. `-i` forces interactive semantics
+(e.g. an interactive shell survives a syntax error) even
+when stdin is a pipe; `+i` forces them off.
+
+### Conformance: the yash suite
+
+POSIX mode was hardened against the external yash shell test
+suite (not vendored into this repository; the regressions it
+found live on as golden tests in `tests/run_tests.sh`).
+Latest results:
+
+- Non-signal test files: **1949 OK, 33 skipped**, and 1
+  reported as an error only because a test marked
+  expected-to-fail now passes.
+- Signal test files, sampled: **180 passing, 0 failing** in
+  each sampled file.
+- crush's own suite: `make test` green (489 entries: 488
+  golden tests plus the 162-test PTY suite), and clean under
+  AddressSanitizer/UBSan.
+
+That is conformance-tested, not certified: crush is still
+not bash (no arrays, `[[ ]]`, `select`, process
+substitution or brace expansion), and the known gaps in §5
+below still apply.
 
 ## 1. Principles
 
@@ -42,7 +157,9 @@
    deliberate crush decision (see ROADMAP scope decisions)
    and POSIX support does not silently reverse it; scripts
    that need POSIX field splitting opt in with
-   `set -o wordsplit` (per `include/posix.h`). Documented
+   `set -o wordsplit` (per `include/posix.h`), or wholesale
+   with POSIX mode (`set -o posix`, `--posix`, invoked as
+   `sh` — see "POSIX mode" above). Documented
    loudly, because it is the one place a POSIX script can
    behave differently here: quote `"$@"`, expect `$var` to
    stay one word.
@@ -93,7 +210,7 @@ executable in dedup.
 | `for NAME <Tab>` / `case WORD <Tab>` | `in` (and `do` for `for`) |
 | `trap 'cmd' <Tab>` | Signal names (`EXIT INT TERM …`), no dash, unlike `kill` |
 | `set <Tab>` | `-e +e -u +u -x +x -a +a -f +f -C +C -o +o --` plus crush's `pipefail`/`trace`, each described by effect |
-| `set -o <Tab>` / `set +o <Tab>` | Option names (`errexit nounset xtrace pipefail allexport noglob noclobber wordsplit trace`) |
+| `set -o <Tab>` / `set +o <Tab>` | Option names (`errexit nounset xtrace pipefail allexport noglob noclobber notify hashall monitor noexec verbose wordsplit trace`; `posix` and `ignoreeof` are valid `set -o` names but are not offered yet — see §5) |
 | `set pipefail <Tab>` | `on`/`off` (existing crush spelling, unchanged) |
 | `local <Tab>` | Variable names, like `export`/`unset` |
 | `$((COU<Tab>` | Bare variable names (arithmetic needs no `$`) |
@@ -175,6 +292,11 @@ against the built shell (0.2.0) and the golden suite:
       `${var^^}`/`${var,}`. Now documented as extensions.
       `${var:?msg}` and `set -u` failures exit a
       non-interactive shell, as §4 promised.
+- [ ] **`--posix`/`-i`/`-l` in `--help`, `posix` in
+      completion**: the flags work (`--posix`, `-o posix`,
+      `-i`, `-l`/`--login`) and `set -o` lists `posix`, but
+      `crush --help` does not mention them yet and Tab after
+      `set -o` does not offer `posix`/`ignoreeof`.
 - [ ] **Here-doc body highlighting** needs lexer/editor
       support (body spans or a side channel like the comment
       start). Until then bodies render plain in continuation;

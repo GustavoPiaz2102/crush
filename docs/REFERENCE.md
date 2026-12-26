@@ -36,14 +36,29 @@ crush -c 'echo hi'      # run a command string (multi-line works)
 crush script.crush a b  # run a script ($0, $1, $2, ...)
 crush -                 # read commands from stdin
 crush config            # interactive configuration manager
+crush --posix script.sh # strict POSIX mode (also: -o posix)
+crush -i                # force interactive semantics (even on a pipe)
+crush -l                # login shell (also: --login; see below)
 crush --trace           # narrate fork/pipe/dup2/execvp while running
 crush --no-config       # ignore config.json and startup.crush
-crush --help            # full usage
+crush --help            # usage (does not list --posix/-i/-l yet)
 crush --version
 ```
 
 Outside a terminal, `crush config` prints the current
 configuration and exits with status 1 instead of opening the UI.
+
+Invoked under the name `sh` (symlink/copy), or `-sh` for a
+login shell, crush starts in POSIX mode with no crush
+configuration at all — no `config.json`, `startup.crush`,
+greeting or history. A login `sh` (also `sh -l`/`sh --login`)
+reads `/etc/profile` then `$HOME/.profile`; an interactive
+`sh` then expands and reads `$ENV`; missing files are
+skipped. Its prompt is `$PS1`, falling back to `$ ` (`# ` for
+root). `crush --posix` alone does none of that startup
+switching: config still applies (add `--no-config` to skip
+it), and `crush -l` reads no profile. Full details:
+[POSIX.md](POSIX.md).
 
 ## Language
 
@@ -53,7 +68,10 @@ splitting after expansion by default** (`X="a b";
 printf '[%s]\n' $X` prints one bracketed word; quote `"$@"`
 as usual, or opt in with `set -o wordsplit`), and the
 interactive layer (highlighting, completion, pretty `ls`)
-never changes what scripts and pipes see.
+never changes what scripts and pipes see. POSIX mode
+(`set -o posix`, `--posix`, invoked as `sh`) removes the
+first difference and more; see "Builtins and options" below
+and [POSIX.md](POSIX.md).
 
 Commands joined by `|` (pipeline), `&&`, `||`, `;`, `&`
 (background) and newlines, with ordered redirections — `>`,
@@ -168,8 +186,13 @@ set -a -f -C      # allexport, noglob, noclobber
 set -n            # noexec: read and parse, do not run (crush -n script)
 set -v            # verbose: print input lines as read
 set -o pipefail   # pipeline status from the last failure
+set -o wordsplit  # POSIX field splitting after expansion
+set -o posix      # POSIX overlay (see below); set +o posix undoes
 set +e            # turn an option off again
 set -o            # list every option and its state
+set +o            # same, printed as re-runnable set commands
+set               # trace/pipefail state; in POSIX mode, all
+                  # variables and function definitions
 trap 'echo bye' EXIT
 trap 'echo interrupted' INT
 trap 'echo child done' CHLD   # runs in addition to reaping
@@ -182,9 +205,24 @@ exec ls           # replace the shell with ls
 crush's own spellings `set pipefail on|off` and
 `set trace on|off` keep working alongside the POSIX forms.
 `crush -eux script` (combinable, plus `-C -f -a -b -m -n -v`,
-`-o name`, `-s` for stdin and `+x`-style clusters)
-sets options from the command line. A trapped signal that
-arrives while `wait` is waiting makes `wait` return at once
+`-o name`, `-s` for stdin, `-i`, `-l` and `+x`-style clusters)
+sets options from the command line.
+
+`set -o posix` is an overlay: it saves `wordsplit`,
+`pipefail` and `trace`, forces `wordsplit` on and
+`pipefail`/`trace` off, and `set +o posix` restores the
+saved values (explicit changes in between win while POSIX
+mode lasts, then are discarded). In POSIX mode, crush-only
+builtins — `history`, `reap`, `help`, `crush`, `trace`, `z`,
+`prevd`, `nextd`, `dirh`, `disown`, `abbr`, `local` — no
+longer shadow `$PATH`: they resolve as external commands, or
+fail with status 127 when not found. `IFS` (default space,
+tab, newline; not imported from the environment when invoked
+as `sh`) drives that field splitting, `read`'s splitting in
+every mode, and the `"$*"` join character; empty `IFS`
+disables splitting, unset `IFS` splits on default whitespace.
+A trapped signal that arrives while `wait` is waiting makes
+`wait` return at once
 with status 128 + signal, leaving the job in the table; the
 trap action then runs. `SIGCHLD` never interrupts `wait`.
 
@@ -263,7 +301,14 @@ the backlog are in [docs/ROADMAP.md](docs/ROADMAP.md) and
   recursive. Those are bash features, deliberately not POSIX
   ones — use `case`, `[ ]` and loops instead.
 - No word splitting after expansion by default, by design;
-  `set -o wordsplit` opts into the POSIX behaviour.
+  `set -o wordsplit` opts into the POSIX behaviour, and
+  POSIX mode (`set -o posix`, `--posix`, invoked as `sh`)
+  opts in wholesale — at the price of `pipefail`/`trace`
+  (forced off) and the crush-only builtins, `local` included,
+  which then resolve through `$PATH` instead. POSIX mode is
+  conformance-tested against the yash suite (1949 OK, 33
+  skipped, non-signal files; see [POSIX.md](POSIX.md)), not
+  certified.
 - `timeout` only accepts whole seconds and shadows the
   coreutils program of the same name.
 - The pretty builtin `ls` covers the common flags; anything it
@@ -282,7 +327,7 @@ src/        one .c per subsystem: lexer, parser, posix, expand,
 include/    the matching headers, with the design notes
 tests/      run_tests.sh (golden suite) + pty_tests.py
 docs/       ROADMAP.md (status, scope, backlog),
-            POSIX.md (POSIX cycle design brief + checklist),
+            POSIX.md (POSIX mode, yash results, design brief),
             RELEASE-0.2.0.md (0.2.0 release notes),
             CUSTOMIZATION.md, IDEAS.md (detailed backlog),
             ACCEPTANCE.md (this cycle's criteria + verification),
