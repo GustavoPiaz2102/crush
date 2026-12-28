@@ -2070,7 +2070,9 @@ static void glob_field(const Field *f, StrVec *out) {
     if (!shell_option_get(OPT_NOGLOB)) {
         for (size_t i = 0; i < f->text.len; i++) {
             if (!(f->flags.buf[i] & (F_LITERAL | F_ANCHOR)) &&
-                strchr("*?[", f->text.buf[i])) {
+                (strchr("*?", f->text.buf[i]) ||
+                (f->text.buf[i] == '[' &&
+                memchr(f->text.buf + i + 1, ']', f->text.len - i - 1)))) {
                 active = 1;
                 break;
             }
